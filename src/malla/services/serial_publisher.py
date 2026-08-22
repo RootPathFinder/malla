@@ -899,7 +899,10 @@ class SerialPublisher:
                     self._pending_nodeinfo_requests.pop(target_node_id, None)
 
     def get_response(
-        self, request_id: int | None = None, timeout: float = 30.0
+        self,
+        request_id: int | None = None,
+        timeout: float = 30.0,
+        require_admin_payload: bool = False,
     ) -> dict[str, Any] | None:
         """
         Wait for and get a response.
@@ -907,41 +910,60 @@ class SerialPublisher:
         Args:
             request_id: Specific request ID to wait for (None for any admin response)
             timeout: Timeout in seconds
+            require_admin_payload: When True, ignore successful routing ACKs and
+                keep waiting for an ADMIN_APP payload (or a NAK).
 
         Returns:
             Response data if received, None if timeout
         """
+        from .tcp_publisher import is_routing_ack_only
+
         if request_id:
             # Wait for specific request
+            deadline = time.time() + timeout
             with self._response_lock:
-                existing = self._pending_responses.get(request_id)
-                if existing:
-                    self._pending_responses.pop(request_id, None)
-                    self._response_events.pop(request_id, None)
-                    return existing
-
                 if request_id not in self._response_events:
                     self._response_events[request_id] = threading.Event()
+                if request_id not in self._pending_responses:
                     self._pending_responses[request_id] = {}
 
-            event = self._response_events[request_id]
-            if event.wait(timeout=timeout):
+            while time.time() < deadline:
                 with self._response_lock:
-                    response = self._pending_responses.pop(request_id, None)
-                    self._response_events.pop(request_id, None)
-                return response if response else None
-            else:
-                # Timeout - clean up
-                with self._response_lock:
-                    self._pending_responses.pop(request_id, None)
-                    self._response_events.pop(request_id, None)
-                return None
+                    existing = self._pending_responses.get(request_id)
+                    if existing:
+                        if require_admin_payload and is_routing_ack_only(existing):
+                            self._pending_responses[request_id] = {}
+                            event = self._response_events.get(request_id)
+                            if event is not None:
+                                event.clear()
+                        else:
+                            self._pending_responses.pop(request_id, None)
+                            self._response_events.pop(request_id, None)
+                            return existing
+
+                remaining = deadline - time.time()
+                if remaining <= 0:
+                    break
+                event = self._response_events.get(request_id)
+                if event is None:
+                    with self._response_lock:
+                        self._response_events[request_id] = threading.Event()
+                        event = self._response_events[request_id]
+                event.wait(timeout=min(remaining, 0.5))
+
+            # Timeout - clean up
+            with self._response_lock:
+                self._pending_responses.pop(request_id, None)
+                self._response_events.pop(request_id, None)
+            return None
         else:
             # Wait for any admin response
             self._admin_response_event.clear()
             if self._admin_response_event.wait(timeout=timeout):
                 response = self._last_admin_response
                 self._last_admin_response = None
+                if require_admin_payload and is_routing_ack_only(response):
+                    return None
                 return response
             return None
 
@@ -1052,7 +1074,9 @@ class SerialPublisher:
         packet_id = self.send_get_device_metadata(target_node_id)
         if packet_id is None:
             return False
-        response = self.get_response(packet_id, timeout=timeout)
+        response = self.get_response(
+            packet_id, timeout=timeout, require_admin_payload=True
+        )
         if not response or response.get("is_nak"):
             return False
         return self.has_session_passkey(target_node_id)

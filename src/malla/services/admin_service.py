@@ -403,8 +403,16 @@ class AdminService:
 
             attempt_info["packet_id"] = packet_id
 
-            # Wait for response
-            response = publisher.get_response(packet_id, timeout=timeout)
+            # Wait for ADMIN_APP payload (ignore routing ACKs that race ahead).
+            # MQTTPublisher.get_response has no require_admin_payload kwarg.
+            try:
+                response = publisher.get_response(
+                    packet_id,
+                    timeout=timeout,
+                    require_admin_payload=True,
+                )
+            except TypeError:
+                response = publisher.get_response(packet_id, timeout=timeout)
 
             if response:
                 if response.get("is_nak"):
@@ -3093,6 +3101,46 @@ class AdminService:
         owner = owner_result.response if owner_result.success else None
         metadata = metadata_result.response if metadata_result.success else None
 
+        # If admin get_owner failed (or returned empty names), try a non-admin
+        # NODEINFO solicit as a best-effort fallback for identity.
+        nodeinfo_fallback = None
+        needs_identity = not owner or not (
+            owner.get("long_name") or owner.get("short_name")
+        )
+        if needs_identity and self.connection_type in (
+            AdminConnectionType.TCP,
+            AdminConnectionType.SERIAL,
+        ):
+            nodeinfo_result = self.request_nodeinfo(
+                target_node_id=target_node_id,
+                timeout=min(timeout, 20.0),
+            )
+            if nodeinfo_result.success and nodeinfo_result.response:
+                nodeinfo_fallback = nodeinfo_result.response
+                if not owner:
+                    owner = {
+                        "id": nodeinfo_fallback.get("hex_id")
+                        or f"!{target_node_id:08x}",
+                        "long_name": nodeinfo_fallback.get("long_name"),
+                        "short_name": nodeinfo_fallback.get("short_name"),
+                        "hw_model": nodeinfo_fallback.get("hw_model"),
+                        "role": nodeinfo_fallback.get("role"),
+                        "is_licensed": nodeinfo_fallback.get("is_licensed"),
+                        "mac_address": nodeinfo_fallback.get("mac_address"),
+                    }
+                else:
+                    owner = dict(owner)
+                    for key in (
+                        "long_name",
+                        "short_name",
+                        "hw_model",
+                        "role",
+                        "is_licensed",
+                        "mac_address",
+                    ):
+                        if not owner.get(key) and nodeinfo_fallback.get(key):
+                            owner[key] = nodeinfo_fallback.get(key)
+
         if not owner and not metadata:
             error = owner_result.error or metadata_result.error or "Rescan failed"
             AdminRepository.update_admin_log_status(
@@ -3148,6 +3196,7 @@ class AdminService:
             mac_address=mac_address,
         )
 
+        owner_from_admin = bool(owner_result.success and owner_result.response)
         response = {
             "node_id": target_node_id,
             "hex_id": f"!{target_node_id:08x}",
@@ -3161,19 +3210,21 @@ class AdminService:
             "has_wifi": metadata.get("has_wifi") if metadata else None,
             "has_bluetooth": metadata.get("has_bluetooth") if metadata else None,
             "can_shutdown": metadata.get("can_shutdown") if metadata else None,
-            "owner_ok": bool(owner),
+            "owner_ok": bool(owner and (long_name or short_name)),
+            "owner_from_admin": owner_from_admin,
+            "owner_from_nodeinfo": bool(nodeinfo_fallback),
             "metadata_ok": bool(metadata),
             "updated": True,
         }
 
         AdminRepository.update_admin_log_status(
             log_id=log_id,
-            status="success" if owner else "partial",
+            status="success" if response["owner_ok"] else "partial",
             response_data=json.dumps(response),
         )
 
         # Partial success if only metadata worked
-        if not owner:
+        if not response["owner_ok"]:
             return AdminCommandResult(
                 success=True,
                 log_id=log_id,
