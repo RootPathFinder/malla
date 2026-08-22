@@ -243,6 +243,13 @@ def test_rescan_node_metadata_only_partial(service, admin_db):
     with (
         patch.object(service, "get_owner", return_value=owner_fail),
         patch.object(service, "test_node_admin", return_value=metadata_result),
+        patch.object(
+            service,
+            "request_nodeinfo",
+            return_value=SimpleNamespace(
+                success=False, error="timeout", log_id=3, response=None
+            ),
+        ),
     ):
         result = service.rescan_node(0x22222222, max_retries=1, timeout=1.0)
 
@@ -253,6 +260,55 @@ def test_rescan_node_metadata_only_partial(service, admin_db):
     assert result.response["hw_model"] == "Heltec V3"
     assert result.response["role"] == "ROUTER"
     assert result.error is not None
+
+
+@pytest.mark.unit
+def test_rescan_node_falls_back_to_nodeinfo(service, admin_db):
+    owner_fail = SimpleNamespace(
+        success=False,
+        error="No response after 1 attempts (timeout)",
+        log_id=1,
+        response=None,
+    )
+    metadata_result = SimpleNamespace(
+        success=True,
+        error=None,
+        log_id=2,
+        response={
+            "firmware_version": "2.7.0",
+            "hw_model": "Heltec V3",
+            "role": 0,
+            "administrable": True,
+        },
+    )
+    nodeinfo_ok = SimpleNamespace(
+        success=True,
+        error=None,
+        log_id=3,
+        response={
+            "hex_id": "!22222222",
+            "long_name": "Fallback Name",
+            "short_name": "FBCK",
+            "hw_model": "Heltec V3",
+            "role": "CLIENT",
+            "is_licensed": False,
+            "mac_address": None,
+        },
+    )
+
+    with (
+        patch.object(service, "get_owner", return_value=owner_fail),
+        patch.object(service, "test_node_admin", return_value=metadata_result),
+        patch.object(service, "request_nodeinfo", return_value=nodeinfo_ok),
+    ):
+        result = service.rescan_node(0x22222222, max_retries=1, timeout=1.0)
+
+    assert result.success is True
+    assert result.response["owner_ok"] is True
+    assert result.response["owner_from_nodeinfo"] is True
+    assert result.response["long_name"] == "Fallback Name"
+    info = _read_node(0x22222222)
+    assert info["long_name"] == "Fallback Name"
 
 
 @pytest.mark.unit
@@ -483,3 +539,126 @@ def test_tcp_publisher_match_nodeinfo_completes_pending():
     assert publisher._match_and_complete_nodeinfo(packet) is True
     assert event.is_set()
     assert response_data["long_name"] == "Matched"
+
+
+@pytest.mark.unit
+def test_is_routing_ack_only():
+    from src.malla.services.tcp_publisher import is_routing_ack_only
+
+    assert is_routing_ack_only(None) is False
+    assert is_routing_ack_only({}) is False
+    assert (
+        is_routing_ack_only(
+            {
+                "is_ack": True,
+                "is_nak": False,
+                "error_reason": "NONE",
+                "routing": {"errorReason": "NONE"},
+            }
+        )
+        is True
+    )
+    assert (
+        is_routing_ack_only(
+            {
+                "is_ack": False,
+                "is_nak": True,
+                "error_reason": "NO_RESPONSE",
+                "routing": {"errorReason": "NO_RESPONSE"},
+            }
+        )
+        is False
+    )
+    assert (
+        is_routing_ack_only(
+            {
+                "is_ack": True,
+                "is_nak": False,
+                "admin_message": object(),
+            }
+        )
+        is False
+    )
+
+
+@pytest.mark.unit
+def test_tcp_get_response_ignores_ack_until_admin_payload():
+    import threading
+    import time
+
+    from meshtastic.protobuf import admin_pb2, mesh_pb2
+
+    from src.malla.services.tcp_publisher import TCPPublisher
+
+    publisher = object.__new__(TCPPublisher)
+    publisher._pending_responses = {}
+    publisher._response_events = {}
+    publisher._response_lock = threading.Lock()
+    publisher._admin_response_event = threading.Event()
+    publisher._last_admin_response = None
+
+    packet_id = 0xABCD
+    publisher._pending_responses[packet_id] = {}
+
+    user = mesh_pb2.User(id="!22222222", long_name="Late Owner", short_name="LATE")
+    admin_msg = admin_pb2.AdminMessage(get_owner_response=user)
+
+    def deliver():
+        # Routing ACK first (what used to falsely complete get_owner)
+        time.sleep(0.05)
+        with publisher._response_lock:
+            publisher._pending_responses[packet_id] = {
+                "is_ack": True,
+                "is_nak": False,
+                "error_reason": "NONE",
+                "routing": {"errorReason": "NONE"},
+            }
+            event = publisher._response_events.get(packet_id)
+            if event:
+                event.set()
+        # Real ADMIN payload slightly later
+        time.sleep(0.1)
+        with publisher._response_lock:
+            publisher._pending_responses[packet_id] = {
+                "is_ack": True,
+                "is_nak": False,
+                "admin_message": admin_msg,
+                "from_node": 0x22222222,
+            }
+            event = publisher._response_events.get(packet_id)
+            if event:
+                event.set()
+
+    threading.Thread(target=deliver, daemon=True).start()
+    response = publisher.get_response(
+        packet_id, timeout=2.0, require_admin_payload=True
+    )
+    assert response is not None
+    assert response.get("admin_message") is not None
+    assert response["admin_message"].get_owner_response.long_name == "Late Owner"
+
+
+@pytest.mark.unit
+def test_tcp_get_response_still_returns_ack_when_not_required():
+    import threading
+
+    from src.malla.services.tcp_publisher import TCPPublisher
+
+    publisher = object.__new__(TCPPublisher)
+    publisher._pending_responses = {}
+    publisher._response_events = {}
+    publisher._response_lock = threading.Lock()
+    publisher._admin_response_event = threading.Event()
+    publisher._last_admin_response = None
+
+    packet_id = 0xBEEF
+    publisher._pending_responses[packet_id] = {
+        "is_ack": True,
+        "is_nak": False,
+        "error_reason": "NONE",
+        "routing": {"errorReason": "NONE"},
+    }
+    response = publisher.get_response(packet_id, timeout=1.0)
+    assert response is not None
+    assert response.get("is_ack") is True
+    assert response.get("admin_message") is None

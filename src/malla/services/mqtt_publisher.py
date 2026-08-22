@@ -249,7 +249,10 @@ class MQTTPublisher:
             logger.error(f"Error handling admin response: {e}")
 
     def get_response(
-        self, packet_id: int, timeout: float = 30.0
+        self,
+        packet_id: int,
+        timeout: float = 30.0,
+        require_admin_payload: bool = False,
     ) -> dict[str, Any] | None:
         """
         Wait for and retrieve a response to a sent packet.
@@ -257,6 +260,8 @@ class MQTTPublisher:
         Args:
             packet_id: The packet ID to wait for a response to
             timeout: Maximum time to wait in seconds
+            require_admin_payload: Accepted for API parity with TCP/Serial;
+                MQTT responses are AdminMessage payloads already.
 
         Returns:
             Response data or None if timeout

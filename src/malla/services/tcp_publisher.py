@@ -35,6 +35,29 @@ from ..utils.telemetry_request import (
 logger = logging.getLogger(__name__)
 
 
+def is_routing_ack_only(response: dict[str, Any] | None) -> bool:
+    """
+    True when a pending reply is only a successful ROUTING_APP ACK.
+
+    Admin *reads* (get_owner, get_config, get_device_metadata, …) send
+    wantAck+wantResponse. The mesh often delivers the routing ACK before the
+    ADMIN_APP payload that carries the real answer. Callers that need the
+    payload must ignore ACK-only replies and keep waiting.
+    """
+    if not response:
+        return False
+    if response.get("admin_message") is not None:
+        return False
+    if response.get("is_nak"):
+        return False
+    # Successful routing ACK (or any is_ack marker without an AdminMessage)
+    if response.get("routing") is not None:
+        return True
+    if response.get("is_ack") and not response.get("is_nak"):
+        return True
+    return False
+
+
 # PKI/Session key related error codes from meshtastic.mesh_pb2.Routing.Error
 # These indicate key synchronization issues that may be recoverable
 class PKIErrorCodes:
@@ -1183,7 +1206,10 @@ class TCPPublisher:
                     self._pending_nodeinfo_requests.pop(target_node_id, None)
 
     def get_response(
-        self, packet_id: int, timeout: float = 30.0
+        self,
+        packet_id: int,
+        timeout: float = 30.0,
+        require_admin_payload: bool = False,
     ) -> dict[str, Any] | None:
         """
         Wait for a response to a sent packet.
@@ -1191,6 +1217,9 @@ class TCPPublisher:
         Args:
             packet_id: The packet ID to wait for
             timeout: Maximum time to wait in seconds
+            require_admin_payload: When True, ignore successful routing ACKs and
+                keep waiting for an ADMIN_APP payload (or a NAK). Use for admin
+                reads such as get_owner / get_config / get_device_metadata.
 
         Returns:
             Response data or None if timeout
@@ -1203,17 +1232,31 @@ class TCPPublisher:
 
         with self._response_lock:
             # If ACK/response already arrived between send and wait, return it
+            # (unless it's only a routing ACK and we need the AdminMessage).
             existing = self._pending_responses.get(packet_id)
             if existing:
-                self._pending_responses.pop(packet_id, None)
-                self._response_events.pop(packet_id, None)
-                logger.info(f"Got buffered response for packet {packet_id}")
-                return existing
+                if require_admin_payload and is_routing_ack_only(existing):
+                    logger.debug(
+                        "Buffered routing ACK for packet %s; waiting for ADMIN_APP",
+                        packet_id,
+                    )
+                    self._pending_responses[packet_id] = {}
+                    self._response_events[packet_id] = event
+                else:
+                    self._pending_responses.pop(packet_id, None)
+                    self._response_events.pop(packet_id, None)
+                    logger.info(f"Got buffered response for packet {packet_id}")
+                    return existing
+            else:
+                self._response_events[packet_id] = event
+                self._pending_responses[packet_id] = {}  # Mark as pending
 
-            self._response_events[packet_id] = event
-            self._pending_responses[packet_id] = {}  # Mark as pending
-
-        logger.debug(f"Waiting for response to packet {packet_id}, timeout={timeout}s")
+        logger.debug(
+            "Waiting for response to packet %s, timeout=%ss require_admin=%s",
+            packet_id,
+            timeout,
+            require_admin_payload,
+        )
 
         # Wait for either specific packet response or general admin response
         start_time = time.time()
@@ -1222,15 +1265,32 @@ class TCPPublisher:
             if event.wait(timeout=0.5):
                 with self._response_lock:
                     if packet_id in self._pending_responses:
-                        response = self._pending_responses.pop(packet_id)
+                        response = self._pending_responses.get(packet_id)
                         if response:  # Has actual response data (not just empty dict)
-                            self._response_events.pop(packet_id, None)
-                            logger.info(f"Got specific response for packet {packet_id}")
-                            return response
+                            if require_admin_payload and is_routing_ack_only(response):
+                                # Keep waiting for the ADMIN_APP payload
+                                self._pending_responses[packet_id] = {}
+                                event.clear()
+                                logger.debug(
+                                    "Ignoring routing ACK for packet %s; "
+                                    "waiting for ADMIN_APP payload",
+                                    packet_id,
+                                )
+                            else:
+                                self._pending_responses.pop(packet_id, None)
+                                self._response_events.pop(packet_id, None)
+                                logger.info(
+                                    f"Got specific response for packet {packet_id}"
+                                )
+                                return response
 
             # Check for general admin response
             if self._admin_response_event.is_set() and self._last_admin_response:
                 response = self._last_admin_response
+                if require_admin_payload and is_routing_ack_only(response):
+                    self._last_admin_response = None
+                    self._admin_response_event.clear()
+                    continue
                 self._last_admin_response = None
                 self._admin_response_event.clear()
                 logger.info(f"Got admin response from {response.get('from_node')}")
@@ -1358,7 +1418,9 @@ class TCPPublisher:
             )
             return False
 
-        response = self.get_response(packet_id, timeout=timeout)
+        response = self.get_response(
+            packet_id, timeout=timeout, require_admin_payload=True
+        )
         if not response:
             logger.warning(
                 f"Timeout refreshing session passkey for !{target_node_id:08x}"
@@ -1392,6 +1454,7 @@ class TCPPublisher:
         max_attempts: int | None = None,
         refresh_timeout: float | None = None,
         auto_recover: bool = True,
+        require_admin_payload: bool = False,
     ) -> dict[str, Any]:
         """
         Send an admin command and await a response, renewing the session passkey
@@ -1404,6 +1467,9 @@ class TCPPublisher:
             max_attempts: Max send attempts including the first (default 3)
             refresh_timeout: Seconds to wait while refreshing the passkey
             auto_recover: When False, do not renew/retry on session errors
+            require_admin_payload: When True, ignore routing ACKs and wait for an
+                ADMIN_APP payload (admin *reads*). Leave False for writes that
+                treat a routing ACK as success.
 
         Returns:
             Dict with success, response, error, error_reason, recovered,
@@ -1433,7 +1499,11 @@ class TCPPublisher:
                 return result
 
             result["packet_id"] = packet_id
-            response = self.get_response(packet_id, timeout=timeout)
+            response = self.get_response(
+                packet_id,
+                timeout=timeout,
+                require_admin_payload=require_admin_payload,
+            )
 
             if not response:
                 result["error"] = (
@@ -1455,6 +1525,11 @@ class TCPPublisher:
             response["is_ack"] = not is_nak
 
             if error_reason == "NONE" and not is_nak:
+                if require_admin_payload and response.get("admin_message") is None:
+                    result["error"] = (
+                        "Received response without ADMIN_APP payload"
+                    )
+                    return result
                 result["success"] = True
                 result["response"] = response
                 if attempt > 1:
@@ -1513,6 +1588,7 @@ class TCPPublisher:
         timeout: float = 30.0,
         auto_recover: bool = True,
         max_attempts: int | None = None,
+        require_admin_payload: bool = True,
     ) -> dict[str, Any]:
         """
         Send an admin message and handle key synchronization errors automatically.
@@ -1527,6 +1603,8 @@ class TCPPublisher:
             timeout: Maximum time to wait for response in seconds
             auto_recover: Whether to attempt automatic recovery on key errors
             max_attempts: Max send attempts including the first (default 3)
+            require_admin_payload: Defaults True (admin reads). Set False when
+                a routing ACK alone is sufficient.
 
         Returns:
             Dict with keys:
@@ -1555,6 +1633,7 @@ class TCPPublisher:
             timeout=timeout,
             max_attempts=max_attempts,
             auto_recover=auto_recover,
+            require_admin_payload=require_admin_payload,
         )
 
     def _get_admin_channel_index(self) -> int:
