@@ -115,7 +115,8 @@ def get_role_name(role_value: int | None) -> str | None:
     if role_value is None:
         return None
     try:
-        return config_pb2.Config.DeviceConfig.Role.Name(int(role_value))
+        role_enum = config_pb2.Config.DeviceConfig.Role.ValueType(int(role_value))
+        return config_pb2.Config.DeviceConfig.Role.Name(role_enum)
     except ValueError:
         return str(role_value)
 
