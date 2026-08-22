@@ -608,6 +608,10 @@
                             <button class="btn btn-outline-primary" type="button" onclick="testNodeAdmin()" id="testNodeBtn">
                                 <i class="bi bi-lightning"></i> Test
                             </button>
+                            <button class="btn btn-outline-secondary" type="button" onclick="requestNodeInfoFromTest()" id="requestNodeInfoBtn"
+                                    title="Request NODEINFO (works without admin access)">
+                                <i class="bi bi-broadcast"></i> Request NodeInfo
+                            </button>
                         </div>
                         <div id="testNodeResults" class="node-autocomplete-results" style="display:none;"></div>
                     </div>
@@ -780,6 +784,12 @@
                                                         title="Refresh admin info"
                                                         id="admin-node-refresh-btn-{{ node.node_id }}">
                                                     <i class="bi bi-arrow-repeat"></i>
+                                                </button>
+                                                <button class="btn btn-outline-secondary"
+                                                        onclick="rescanNodeIdentity({{ node.node_id }})"
+                                                        title="Rescan node identity (name, hardware, role, firmware)"
+                                                        id="admin-node-rescan-btn-{{ node.node_id }}">
+                                                    <i class="bi bi-radar"></i>
                                                 </button>
                                                 <button class="btn btn-outline-primary"
                                                         onclick="selectNode({{ node.node_id }})"
@@ -2961,6 +2971,12 @@
                     <p class="text-muted mb-3">
                         Configure the node owner name and settings. These settings identify your node on the mesh.
                     </p>
+                    <div class="d-flex justify-content-end mb-3">
+                        <button type="button" class="btn btn-sm btn-outline-secondary" id="userSettingsRescanBtn"
+                                onclick="rescanUserSettingsFromNode()">
+                            <i class="bi bi-radar"></i> Fetch from node
+                        </button>
+                    </div>
                     <div class="mb-3">
                         <label class="form-label">Long Name <span class="text-danger">*</span></label>
                         <input type="text" class="form-control" id="userLongName"
@@ -4405,6 +4421,61 @@
         }
     }
 
+    // Request NODEINFO from any node (no admin key required)
+    async function requestNodeInfoFromTest() {
+        const nodeId = getNodeIdFromInput('testNodeInput');
+        if (!nodeId) {
+            alert('Please enter a node ID');
+            return;
+        }
+
+        const btn = document.getElementById('requestNodeInfoBtn');
+        const resultDiv = document.getElementById('testNodeResult');
+        if (btn) {
+            btn.disabled = true;
+            btn.innerHTML = '<span class="spinner-border spinner-border-sm"></span> Requesting…';
+        }
+        resultDiv.classList.add('d-none');
+
+        try {
+            const response = await fetch(
+                `/api/admin/node/${encodeURIComponent(nodeId)}/request-nodeinfo`,
+                { method: 'POST' }
+            );
+            const data = await response.json();
+            resultDiv.classList.remove('d-none', 'alert-success', 'alert-warning', 'alert-danger');
+
+            if (data.success) {
+                const info = data.response || {};
+                const summary = [
+                    info.long_name,
+                    info.short_name ? `[${info.short_name}]` : null,
+                    info.hw_model,
+                    info.role,
+                ].filter(Boolean).join(' · ');
+                resultDiv.classList.add('alert-success');
+                resultDiv.innerHTML = `<i class="bi bi-check-circle"></i> <strong>NODEINFO received</strong>
+                    for ${data.hex_id}: ${summary || '(no name fields)'}
+                    <button class="btn btn-sm btn-outline-success ms-2" onclick="location.reload()">
+                        <i class="bi bi-arrow-clockwise"></i> Refresh Page
+                    </button>`;
+            } else {
+                resultDiv.classList.add('alert-warning');
+                resultDiv.innerHTML = `<i class="bi bi-exclamation-triangle"></i> <strong>No NODEINFO reply</strong><br>
+                    ${data.error || 'Timed out or throttled by firmware.'}`;
+            }
+        } catch (error) {
+            resultDiv.classList.remove('d-none');
+            resultDiv.classList.add('alert-danger');
+            resultDiv.innerHTML = `<i class="bi bi-x-circle"></i> Error: ${error.message}`;
+        } finally {
+            if (btn) {
+                btn.disabled = false;
+                btn.innerHTML = '<i class="bi bi-broadcast"></i> Request NodeInfo';
+            }
+        }
+    }
+
     // Clear PKI cache for a node and retry admin test
     // If removeFromNodedb is true, also remove the stale node from gateway's nodedb
     async function clearPkiCacheAndRetry(nodeId, removeFromNodedb = false) {
@@ -5320,6 +5391,68 @@
         }
     }
 
+    // Rescan node identity via admin get_owner + device metadata
+    async function rescanNodeIdentity(nodeId) {
+        const rescanBtn = document.getElementById(`admin-node-rescan-btn-${nodeId}`);
+        const nameCell = document.querySelector(`#admin-node-row-${nodeId} td:first-child`);
+        const fwCell = document.getElementById(`admin-node-fw-${nodeId}`);
+        const hwCell = document.getElementById(`admin-node-hw-${nodeId}`);
+
+        if (rescanBtn) {
+            rescanBtn.disabled = true;
+            rescanBtn.innerHTML = '<span class="spinner-border spinner-border-sm"></span>';
+        }
+
+        try {
+            const response = await fetch(
+                `/api/admin/node/${encodeURIComponent(nodeId)}/rescan`,
+                { method: 'POST' }
+            );
+            const data = await response.json();
+
+            if (!response.ok || data.error && !data.success) {
+                throw new Error(data.error || 'Rescan failed');
+            }
+
+            const info = data.response || {};
+            if (nameCell) {
+                const display = info.long_name || info.short_name || 'Unknown';
+                const hex = info.hex_id || `!${Number(nodeId).toString(16).padStart(8, '0')}`;
+                const link = nameCell.querySelector('a strong');
+                const code = nameCell.querySelector('code');
+                if (link) link.textContent = display;
+                if (code) code.textContent = hex;
+            }
+            if (info.hw_model && hwCell) {
+                hwCell.textContent = info.hw_model;
+            }
+            if (info.firmware_version && fwCell) {
+                fwCell.textContent = info.firmware_version;
+            }
+
+            const parts = [];
+            if (info.long_name) parts.push(info.long_name);
+            if (info.short_name) parts.push(`[${info.short_name}]`);
+            if (info.hw_model) parts.push(info.hw_model);
+            if (info.role) parts.push(info.role);
+            if (info.firmware_version) parts.push(`fw ${info.firmware_version}`);
+
+            const summary = parts.length ? parts.join(' · ') : data.hex_id;
+            if (data.warning) {
+                showAlert('warning', `Rescan partial for ${data.hex_id}: ${summary}. ${data.warning}`);
+            } else {
+                showAlert('success', `Rescanned ${data.hex_id}: ${summary}`);
+            }
+        } catch (error) {
+            showAlert('danger', `Rescan failed: ${error.message}`);
+        } finally {
+            if (rescanBtn) {
+                rescanBtn.disabled = false;
+                rescanBtn.innerHTML = '<i class="bi bi-radar"></i>';
+            }
+        }
+    }
+
     // State for refresh all operation
     let refreshAllInProgress = false;
     let refreshAllCancelled = false;
@@ -5592,6 +5725,50 @@
             document.getElementById('userSettingsError').style.display = 'block';
             document.getElementById('userSettingsForm').style.display = 'block';
             document.getElementById('userSettingsSaveBtn').disabled = false;
+        }
+    }
+
+    // Pull live owner identity from the node via admin rescan
+    async function rescanUserSettingsFromNode() {
+        const nodeId = userSettingsNodeId || getNodeIdFromInput('targetNodeInput');
+        if (!nodeId) {
+            alert('Please enter a target node ID first');
+            return;
+        }
+
+        const btn = document.getElementById('userSettingsRescanBtn');
+        if (btn) {
+            btn.disabled = true;
+            btn.innerHTML = '<span class="spinner-border spinner-border-sm"></span> Fetching…';
+        }
+        addCommandLog(`Rescanning identity from node ${nodeId}…`);
+
+        try {
+            const response = await fetch(
+                `/api/admin/node/${encodeURIComponent(nodeId)}/rescan`,
+                { method: 'POST' }
+            );
+            const data = await response.json();
+            if (!data.success) {
+                throw new Error(data.error || 'Rescan failed');
+            }
+            const info = data.response || {};
+            document.getElementById('userLongName').value = info.long_name || '';
+            document.getElementById('userShortName').value = info.short_name || '';
+            document.getElementById('userIsLicensed').checked = !!info.is_licensed;
+            addCommandLog(
+                `Fetched from node: ${info.long_name || '(no long name)'} ` +
+                `[${info.short_name || '????'}] hw=${info.hw_model || '?'} role=${info.role || '?'}`
+            );
+            showAlert('success', `Loaded identity from ${data.hex_id}`);
+        } catch (error) {
+            addCommandLog(`Rescan failed: ${error.message}`, 'error');
+            showAlert('danger', `Fetch from node failed: ${error.message}`);
+        } finally {
+            if (btn) {
+                btn.disabled = false;
+                btn.innerHTML = '<i class="bi bi-radar"></i> Fetch from node';
+            }
         }
     }
 

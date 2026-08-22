@@ -110,6 +110,16 @@ def get_hardware_model_name(hw_model_value: int | None) -> str | None:
         return str(hw_model_value)
 
 
+def get_role_name(role_value: int | None) -> str | None:
+    """Convert DeviceConfig.Role enum value to a string name for node_info."""
+    if role_value is None:
+        return None
+    try:
+        return config_pb2.Config.DeviceConfig.Role.Name(int(role_value))
+    except ValueError:
+        return str(role_value)
+
+
 class AdminConnectionType(Enum):
     """Connection type for admin operations."""
 
@@ -131,6 +141,12 @@ class AdminPublisher(Protocol):
     ) -> dict[str, Any] | None: ...
 
     def send_get_device_metadata(
+        self,
+        target_node_id: int,
+        from_node_id: int | None = None,
+    ) -> int | None: ...
+
+    def send_get_owner(
         self,
         target_node_id: int,
         from_node_id: int | None = None,
@@ -2922,6 +2938,361 @@ class AdminService:
             send_failure_message=(
                 f"Failed to send admin message via {conn_type.value}"
             ),
+        )
+
+    def get_owner(
+        self,
+        target_node_id: int,
+        max_retries: int = 3,
+        retry_delay: float = 2.0,
+        timeout: float = 30.0,
+    ) -> AdminCommandResult:
+        """
+        Request owner/user identity from a remote node.
+
+        Returns long_name, short_name, hw_model, role, is_licensed, etc.
+        """
+        gateway_id = self.gateway_node_id
+        if not gateway_id:
+            return AdminCommandResult(
+                success=False,
+                error="No gateway node configured",
+            )
+
+        conn_type = self.connection_type
+        publisher = self._get_publisher()
+
+        log_id = AdminRepository.log_admin_command(
+            target_node_id=target_node_id,
+            command_type="get_owner",
+            command_data=json.dumps(
+                {
+                    "connection_type": conn_type.value,
+                    "max_retries": max_retries,
+                }
+            ),
+        )
+
+        def send_func() -> int | None:
+            if conn_type == AdminConnectionType.MQTT:
+                return publisher.send_get_owner(
+                    target_node_id=target_node_id,
+                    from_node_id=gateway_id,
+                )
+            return publisher.send_get_owner(target_node_id=target_node_id)
+
+        def parse_response(response: dict[str, Any]) -> dict[str, Any] | None:
+            admin_msg = response.get("admin_message")
+            if not admin_msg or not hasattr(admin_msg, "HasField"):
+                return None
+            if not admin_msg.HasField("get_owner_response"):
+                return None
+            user = admin_msg.get_owner_response
+            mac_address = None
+            if getattr(user, "macaddr", None):
+                try:
+                    mac_address = user.macaddr.hex(":")
+                except Exception:
+                    mac_address = None
+            return {
+                "id": getattr(user, "id", None) or f"!{target_node_id:08x}",
+                "long_name": user.long_name or None,
+                "short_name": user.short_name or None,
+                "hw_model": get_hardware_model_name(user.hw_model),
+                "hw_model_raw": int(user.hw_model) if user.hw_model else None,
+                "role": get_role_name(user.role),
+                "role_raw": int(user.role) if user.role is not None else None,
+                "is_licensed": bool(user.is_licensed),
+                "mac_address": mac_address,
+                "is_unmessagable": bool(getattr(user, "is_unmessagable", False)),
+            }
+
+        success, owner_data, retry_info = self._send_with_retry(
+            send_func=send_func,
+            response_parser=parse_response,
+            max_retries=max_retries,
+            retry_delay=retry_delay,
+            timeout=timeout,
+            command_name="get_owner",
+            target_node_id=target_node_id,
+        )
+
+        attempts = len(retry_info)
+        if success and owner_data:
+            AdminRepository.update_admin_log_status(
+                log_id=log_id,
+                status="success",
+                response_data=json.dumps(
+                    {"owner": owner_data, "attempts": attempts}
+                ),
+            )
+            return AdminCommandResult(
+                success=True,
+                log_id=log_id,
+                response=owner_data,
+                attempts=attempts,
+                retry_info=retry_info,
+            )
+
+        last_error = "No response received"
+        if retry_info:
+            last_error = retry_info[-1].get("error", last_error)
+        AdminRepository.update_admin_log_status(
+            log_id=log_id,
+            status="timeout",
+            error_message=f"Failed after {attempts} attempts: {last_error}",
+        )
+        return AdminCommandResult(
+            success=False,
+            log_id=log_id,
+            error=f"No response after {attempts} attempts (timeout)",
+            attempts=attempts,
+            retry_info=retry_info,
+        )
+
+    def rescan_node(
+        self,
+        target_node_id: int,
+        max_retries: int = 3,
+        timeout: float = 30.0,
+    ) -> AdminCommandResult:
+        """
+        Rescan a node: fetch owner identity + device metadata and update local DB.
+
+        Refreshes long/short name, hardware, role, licensed flag, and firmware
+        via admin get_owner + get_device_metadata.
+        """
+        from ..database.repositories import NodeRepository
+
+        gateway_id = self.gateway_node_id
+        if not gateway_id:
+            return AdminCommandResult(
+                success=False,
+                error="No gateway node configured. Set admin_gateway_node_id in config or connect via TCP.",
+            )
+
+        log_id = AdminRepository.log_admin_command(
+            target_node_id=target_node_id,
+            command_type="rescan_node",
+            command_data=json.dumps(
+                {
+                    "action": "get_owner+get_device_metadata",
+                    "connection_type": self.connection_type.value,
+                }
+            ),
+        )
+
+        owner_result = self.get_owner(
+            target_node_id=target_node_id,
+            max_retries=max_retries,
+            timeout=timeout,
+        )
+        # test_node_admin also refreshes administrable_nodes + firmware
+        metadata_result = self.test_node_admin(target_node_id=target_node_id)
+
+        owner = owner_result.response if owner_result.success else None
+        metadata = metadata_result.response if metadata_result.success else None
+
+        if not owner and not metadata:
+            error = owner_result.error or metadata_result.error or "Rescan failed"
+            AdminRepository.update_admin_log_status(
+                log_id=log_id,
+                status="failed",
+                error_message=error,
+            )
+            return AdminCommandResult(
+                success=False,
+                log_id=log_id,
+                error=error,
+                response={
+                    "owner_ok": False,
+                    "metadata_ok": False,
+                    "owner_error": owner_result.error,
+                    "metadata_error": metadata_result.error,
+                },
+            )
+
+        # Prefer owner fields for identity; fall back to metadata for hw/role.
+        long_name = owner.get("long_name") if owner else None
+        short_name = owner.get("short_name") if owner else None
+        is_licensed = owner.get("is_licensed") if owner else None
+        mac_address = owner.get("mac_address") if owner else None
+        hex_id = owner.get("id") if owner else f"!{target_node_id:08x}"
+
+        hw_model = None
+        role = None
+        if owner:
+            hw_model = owner.get("hw_model")
+            role = owner.get("role")
+        if metadata:
+            hw_model = hw_model or metadata.get("hw_model")
+            # metadata role may be an int
+            meta_role = metadata.get("role")
+            if role is None and meta_role is not None:
+                role = (
+                    get_role_name(meta_role)
+                    if isinstance(meta_role, int)
+                    else str(meta_role)
+                )
+
+        firmware_version = metadata.get("firmware_version") if metadata else None
+
+        NodeRepository.upsert_node_identity(
+            node_id=target_node_id,
+            hex_id=hex_id if isinstance(hex_id, str) else f"!{target_node_id:08x}",
+            long_name=long_name,
+            short_name=short_name,
+            hw_model=hw_model,
+            role=role,
+            is_licensed=is_licensed,
+            mac_address=mac_address,
+        )
+
+        response = {
+            "node_id": target_node_id,
+            "hex_id": f"!{target_node_id:08x}",
+            "long_name": long_name,
+            "short_name": short_name,
+            "hw_model": hw_model,
+            "role": role,
+            "is_licensed": is_licensed,
+            "mac_address": mac_address,
+            "firmware_version": firmware_version,
+            "has_wifi": metadata.get("has_wifi") if metadata else None,
+            "has_bluetooth": metadata.get("has_bluetooth") if metadata else None,
+            "can_shutdown": metadata.get("can_shutdown") if metadata else None,
+            "owner_ok": bool(owner),
+            "metadata_ok": bool(metadata),
+            "updated": True,
+        }
+
+        AdminRepository.update_admin_log_status(
+            log_id=log_id,
+            status="success" if owner else "partial",
+            response_data=json.dumps(response),
+        )
+
+        # Partial success if only metadata worked
+        if not owner:
+            return AdminCommandResult(
+                success=True,
+                log_id=log_id,
+                response=response,
+                error=(
+                    "Owner identity request failed; firmware/metadata updated only. "
+                    f"({owner_result.error})"
+                ),
+            )
+
+        return AdminCommandResult(
+            success=True,
+            log_id=log_id,
+            response=response,
+        )
+
+    def request_nodeinfo(
+        self,
+        target_node_id: int,
+        timeout: float = 30.0,
+    ) -> AdminCommandResult:
+        """
+        Best-effort NODEINFO solicit (no admin key required).
+
+        Works for any reachable node via the connected TCP/Serial gateway.
+        Firmware may throttle or ignore replies.
+        """
+        from ..database.repositories import NodeRepository
+
+        gateway_id = self.gateway_node_id
+        if not gateway_id:
+            return AdminCommandResult(
+                success=False,
+                error="No gateway node configured. Connect via TCP or Serial first.",
+            )
+
+        conn_type = self.connection_type
+        if conn_type not in (AdminConnectionType.TCP, AdminConnectionType.SERIAL):
+            return AdminCommandResult(
+                success=False,
+                error="Request NodeInfo requires a TCP or Serial connection",
+            )
+
+        log_id = AdminRepository.log_admin_command(
+            target_node_id=target_node_id,
+            command_type="request_nodeinfo",
+            command_data=json.dumps(
+                {
+                    "connection_type": conn_type.value,
+                    "timeout": timeout,
+                }
+            ),
+        )
+
+        publisher = self._get_publisher()
+        if not hasattr(publisher, "request_nodeinfo"):
+            AdminRepository.update_admin_log_status(
+                log_id=log_id,
+                status="failed",
+                error_message="Publisher does not support request_nodeinfo",
+            )
+            return AdminCommandResult(
+                success=False,
+                log_id=log_id,
+                error="Publisher does not support request_nodeinfo",
+            )
+
+        identity = publisher.request_nodeinfo(
+            target_node_id=target_node_id,
+            timeout=timeout,
+        )
+
+        if not identity:
+            AdminRepository.update_admin_log_status(
+                log_id=log_id,
+                status="timeout",
+                error_message="No NODEINFO reply (timeout or throttled)",
+            )
+            return AdminCommandResult(
+                success=False,
+                log_id=log_id,
+                error=(
+                    "No NODEINFO reply received. The node may be offline, "
+                    "out of range, or firmware may have throttled the reply."
+                ),
+            )
+
+        NodeRepository.upsert_node_identity(
+            node_id=target_node_id,
+            hex_id=identity.get("id") or f"!{target_node_id:08x}",
+            long_name=identity.get("long_name"),
+            short_name=identity.get("short_name"),
+            hw_model=identity.get("hw_model"),
+            role=identity.get("role"),
+            is_licensed=identity.get("is_licensed"),
+            mac_address=identity.get("mac_address"),
+        )
+
+        response = {
+            "node_id": target_node_id,
+            "hex_id": f"!{target_node_id:08x}",
+            "long_name": identity.get("long_name"),
+            "short_name": identity.get("short_name"),
+            "hw_model": identity.get("hw_model"),
+            "role": identity.get("role"),
+            "is_licensed": identity.get("is_licensed"),
+            "mac_address": identity.get("mac_address"),
+            "updated": True,
+            "method": "nodeinfo_solicit",
+        }
+        AdminRepository.update_admin_log_status(
+            log_id=log_id,
+            status="success",
+            response_data=json.dumps(response),
+        )
+        return AdminCommandResult(
+            success=True,
+            log_id=log_id,
+            response=response,
         )
 
     def get_config_schema(self, config_type: str) -> list[dict[str, Any]]:
