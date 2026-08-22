@@ -27,6 +27,22 @@ def normalize_node_id(value: Any) -> int | None:
     return None
 
 
+def _hw_model_name(hw_model_value: int) -> str:
+    try:
+        hw_enum = mesh_pb2.HardwareModel.ValueType(hw_model_value)
+        return mesh_pb2.HardwareModel.Name(hw_enum).replace("UNSET", "Unknown")
+    except ValueError:
+        return str(hw_model_value)
+
+
+def _role_name(role_value: int) -> str:
+    try:
+        role_enum = config_pb2.Config.DeviceConfig.Role.ValueType(int(role_value))
+        return config_pb2.Config.DeviceConfig.Role.Name(role_enum)
+    except ValueError:
+        return str(role_value)
+
+
 def user_dict_from_protobuf(user: mesh_pb2.User, node_id: int | None = None) -> dict[str, Any]:
     """Convert a mesh User protobuf into a JSON-friendly identity dict."""
     mac_address = None
@@ -36,19 +52,8 @@ def user_dict_from_protobuf(user: mesh_pb2.User, node_id: int | None = None) -> 
         except Exception:
             mac_address = None
 
-    hw_model = None
-    try:
-        if user.hw_model:
-            hw_model = mesh_pb2.HardwareModel.Name(user.hw_model).replace("UNSET", "Unknown")
-    except ValueError:
-        hw_model = str(user.hw_model)
-
-    role = None
-    try:
-        if user.role is not None:
-            role = config_pb2.Config.DeviceConfig.Role.Name(user.role)
-    except ValueError:
-        role = str(user.role)
+    hw_model = _hw_model_name(int(user.hw_model)) if user.hw_model else None
+    role = _role_name(int(user.role)) if user.role is not None else None
 
     hex_id = getattr(user, "id", None) or (
         f"!{node_id:08x}" if node_id is not None else None
@@ -77,15 +82,9 @@ def parse_nodeinfo_user_from_packet(packet: dict[str, Any]) -> dict[str, Any] | 
         role = user_obj.get("role")
         mac = user_obj.get("macaddr") or user_obj.get("mac_address")
         if isinstance(hw, int):
-            try:
-                hw = mesh_pb2.HardwareModel.Name(hw).replace("UNSET", "Unknown")
-            except ValueError:
-                hw = str(hw)
+            hw = _hw_model_name(hw)
         if isinstance(role, int):
-            try:
-                role = config_pb2.Config.DeviceConfig.Role.Name(role)
-            except ValueError:
-                role = str(role)
+            role = _role_name(role)
         if isinstance(mac, (bytes, bytearray)):
             mac = bytes(mac).hex(":")
         return {
