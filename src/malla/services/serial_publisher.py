@@ -945,6 +945,28 @@ class SerialPublisher:
             want_response=True,
         )
 
+    def send_get_owner(
+        self,
+        target_node_id: int,
+    ) -> int | None:
+        """
+        Request owner/user identity from a target node.
+
+        Args:
+            target_node_id: The target node ID
+
+        Returns:
+            Packet ID if sent successfully
+        """
+        admin_msg = admin_pb2.AdminMessage()
+        admin_msg.get_owner_request = True
+
+        return self.send_admin_message(
+            target_node_id=target_node_id,
+            admin_message=admin_msg,
+            want_response=True,
+        )
+
     def send_get_config(
         self,
         target_node_id: int,

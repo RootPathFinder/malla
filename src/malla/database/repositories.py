@@ -3252,6 +3252,65 @@ class NodeRepository:
             return None
 
     @staticmethod
+    def upsert_node_identity(
+        node_id: int,
+        *,
+        hex_id: str | None = None,
+        long_name: str | None = None,
+        short_name: str | None = None,
+        hw_model: str | None = None,
+        role: str | None = None,
+        is_licensed: bool | None = None,
+        mac_address: str | None = None,
+    ) -> None:
+        """Insert or update node identity fields from an admin rescan / get_owner."""
+        conn = get_db_connection()
+        cursor = conn.cursor()
+        now = time.time()
+        resolved_hex = hex_id or f"!{int(node_id):08x}"
+
+        cursor.execute(
+            """
+            INSERT INTO node_info (
+                node_id, hex_id, long_name, short_name, hw_model, role,
+                is_licensed, mac_address, first_seen, last_updated
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(node_id) DO UPDATE SET
+                hex_id = COALESCE(excluded.hex_id, hex_id),
+                long_name = COALESCE(excluded.long_name, long_name),
+                short_name = COALESCE(excluded.short_name, short_name),
+                hw_model = COALESCE(excluded.hw_model, hw_model),
+                role = COALESCE(excluded.role, role),
+                is_licensed = COALESCE(excluded.is_licensed, is_licensed),
+                mac_address = COALESCE(excluded.mac_address, mac_address),
+                last_updated = excluded.last_updated
+            """,
+            (
+                int(node_id),
+                resolved_hex,
+                long_name,
+                short_name,
+                hw_model,
+                role,
+                int(is_licensed) if is_licensed is not None else None,
+                mac_address,
+                now,
+                now,
+            ),
+        )
+        conn.commit()
+        conn.close()
+        logger.info(
+            "Upserted node identity for !%08x: long=%r short=%r hw=%r role=%r",
+            int(node_id),
+            long_name,
+            short_name,
+            hw_model,
+            role,
+        )
+
+    @staticmethod
     def get_bulk_node_names(node_ids: list[int]) -> dict[int, str]:
         """Get node names in bulk for efficiency."""
         if not node_ids:

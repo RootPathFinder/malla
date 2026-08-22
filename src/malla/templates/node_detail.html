@@ -187,6 +187,12 @@
                 <a id="adminButton" href="/admin?node={{ node.hex_id }}" class="btn btn-sm btn-outline-info d-none ms-2" title="Administer this node">
                     <i class="bi bi-sliders"></i> Admin
                 </a>
+                <button id="rescanNodeButton" type="button"
+                        class="btn btn-sm btn-outline-secondary d-none ms-2"
+                        onclick="rescanNodeFromDetail()"
+                        title="Rescan node identity (name, hardware, role, firmware)">
+                    <i class="bi bi-radar"></i> Rescan
+                </button>
                 <button type="button" class="btn btn-sm btn-outline-warning ms-2"
                         data-pin-node-id="{{ node.node_id }}"
                         data-pin-node-name="{{ node.node_name }}"
@@ -1613,6 +1619,12 @@ async function checkAdminStatus() {
                 adminButton.classList.remove('d-none');
             }
 
+            // Show the rescan button
+            const rescanButton = document.getElementById('rescanNodeButton');
+            if (rescanButton) {
+                rescanButton.classList.remove('d-none');
+            }
+
             // Display device firmware when admin check returns it
             if (data.details && data.details.firmware_version) {
                 const firmwareRow = document.getElementById('device-firmware-row');
@@ -1632,6 +1644,41 @@ async function checkAdminStatus() {
     } catch (error) {
         // Silently fail - admin feature may not be available
         console.debug('Admin check failed:', error);
+    }
+}
+
+async function rescanNodeFromDetail() {
+    const nodeId = document.querySelector('script[data-node-id]').getAttribute('data-node-id');
+    const btn = document.getElementById('rescanNodeButton');
+    if (btn) {
+        btn.disabled = true;
+        btn.innerHTML = '<span class="spinner-border spinner-border-sm"></span> Rescanning…';
+    }
+    try {
+        const response = await fetch(`/api/admin/node/${encodeURIComponent(nodeId)}/rescan`, {
+            method: 'POST',
+        });
+        const data = await response.json();
+        if (!data.success) {
+            throw new Error(data.error || 'Rescan failed');
+        }
+        const info = data.response || {};
+        const summary = [
+            info.long_name,
+            info.short_name ? `[${info.short_name}]` : null,
+            info.hw_model,
+            info.role,
+            info.firmware_version ? `fw ${info.firmware_version}` : null,
+        ].filter(Boolean).join(' · ');
+        alert(`Rescan complete: ${summary || data.hex_id}\n\nReloading page…`);
+        window.location.reload();
+    } catch (error) {
+        alert('Rescan failed: ' + error.message);
+    } finally {
+        if (btn) {
+            btn.disabled = false;
+            btn.innerHTML = '<i class="bi bi-radar"></i> Rescan';
+        }
     }
 }
 
