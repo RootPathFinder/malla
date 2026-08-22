@@ -773,6 +773,41 @@ def api_rescan_node(node_id):
         return jsonify({"error": str(e)}), 500
 
 
+@admin_bp.route("/api/admin/node/<node_id>/request-nodeinfo", methods=["POST"])
+def api_request_nodeinfo(node_id):
+    """
+    Best-effort NODEINFO solicit (no admin key required).
+
+    Asks the node to reply with its User identity over the mesh. Works for
+    non-administrable nodes when reachable via the TCP/Serial gateway.
+    """
+    try:
+        node_id_int = convert_node_id(node_id)
+        timeout = request.args.get("timeout", 30.0, type=float)
+
+        admin_service = get_admin_service()
+        result = admin_service.request_nodeinfo(
+            target_node_id=node_id_int,
+            timeout=timeout,
+        )
+
+        payload = {
+            "success": result.success,
+            "node_id": node_id_int,
+            "hex_id": f"!{node_id_int:08x}",
+            "response": result.response,
+            "log_id": result.log_id,
+        }
+        if result.error:
+            payload["error"] = result.error
+
+        return jsonify(payload), 200
+
+    except Exception as e:
+        logger.error(f"Error requesting nodeinfo: {e}")
+        return jsonify({"error": str(e)}), 500
+
+
 # ============================================================================
 # API Routes - Configuration
 # ============================================================================

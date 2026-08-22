@@ -3190,6 +3190,111 @@ class AdminService:
             response=response,
         )
 
+    def request_nodeinfo(
+        self,
+        target_node_id: int,
+        timeout: float = 30.0,
+    ) -> AdminCommandResult:
+        """
+        Best-effort NODEINFO solicit (no admin key required).
+
+        Works for any reachable node via the connected TCP/Serial gateway.
+        Firmware may throttle or ignore replies.
+        """
+        from ..database.repositories import NodeRepository
+
+        gateway_id = self.gateway_node_id
+        if not gateway_id:
+            return AdminCommandResult(
+                success=False,
+                error="No gateway node configured. Connect via TCP or Serial first.",
+            )
+
+        conn_type = self.connection_type
+        if conn_type not in (AdminConnectionType.TCP, AdminConnectionType.SERIAL):
+            return AdminCommandResult(
+                success=False,
+                error="Request NodeInfo requires a TCP or Serial connection",
+            )
+
+        log_id = AdminRepository.log_admin_command(
+            target_node_id=target_node_id,
+            command_type="request_nodeinfo",
+            command_data=json.dumps(
+                {
+                    "connection_type": conn_type.value,
+                    "timeout": timeout,
+                }
+            ),
+        )
+
+        publisher = self._get_publisher()
+        if not hasattr(publisher, "request_nodeinfo"):
+            AdminRepository.update_admin_log_status(
+                log_id=log_id,
+                status="failed",
+                error_message="Publisher does not support request_nodeinfo",
+            )
+            return AdminCommandResult(
+                success=False,
+                log_id=log_id,
+                error="Publisher does not support request_nodeinfo",
+            )
+
+        identity = publisher.request_nodeinfo(
+            target_node_id=target_node_id,
+            timeout=timeout,
+        )
+
+        if not identity:
+            AdminRepository.update_admin_log_status(
+                log_id=log_id,
+                status="timeout",
+                error_message="No NODEINFO reply (timeout or throttled)",
+            )
+            return AdminCommandResult(
+                success=False,
+                log_id=log_id,
+                error=(
+                    "No NODEINFO reply received. The node may be offline, "
+                    "out of range, or firmware may have throttled the reply."
+                ),
+            )
+
+        NodeRepository.upsert_node_identity(
+            node_id=target_node_id,
+            hex_id=identity.get("id") or f"!{target_node_id:08x}",
+            long_name=identity.get("long_name"),
+            short_name=identity.get("short_name"),
+            hw_model=identity.get("hw_model"),
+            role=identity.get("role"),
+            is_licensed=identity.get("is_licensed"),
+            mac_address=identity.get("mac_address"),
+        )
+
+        response = {
+            "node_id": target_node_id,
+            "hex_id": f"!{target_node_id:08x}",
+            "long_name": identity.get("long_name"),
+            "short_name": identity.get("short_name"),
+            "hw_model": identity.get("hw_model"),
+            "role": identity.get("role"),
+            "is_licensed": identity.get("is_licensed"),
+            "mac_address": identity.get("mac_address"),
+            "updated": True,
+            "method": "nodeinfo_solicit",
+        }
+        AdminRepository.update_admin_log_status(
+            log_id=log_id,
+            status="success",
+            response_data=json.dumps(response),
+        )
+        return AdminCommandResult(
+            success=True,
+            log_id=log_id,
+            response=response,
+        )
+
     def get_config_schema(self, config_type: str) -> list[dict[str, Any]]:
         """
         Get the field schema for a config type.

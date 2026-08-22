@@ -296,3 +296,190 @@ def test_api_rescan_node_route(service, admin_db):
     assert data["hex_id"] == "!22222222"
     mocked.assert_called_once()
     assert mocked.call_args.kwargs["target_node_id"] == 0x22222222
+
+
+@pytest.mark.unit
+def test_parse_nodeinfo_user_from_packet_dict():
+    from src.malla.utils.nodeinfo_request import parse_nodeinfo_user_from_packet
+
+    packet = {
+        "from": 0x22222222,
+        "decoded": {
+            "portnum": "NODEINFO_APP",
+            "user": {
+                "id": "!22222222",
+                "longName": "Solicit Node",
+                "shortName": "SOLI",
+                "hwModel": "RAK4631",
+                "role": "CLIENT",
+                "isLicensed": False,
+                "macaddr": "aa:bb:cc:dd:ee:ff",
+            },
+        },
+    }
+    parsed = parse_nodeinfo_user_from_packet(packet)
+    assert parsed is not None
+    assert parsed["long_name"] == "Solicit Node"
+    assert parsed["short_name"] == "SOLI"
+    assert parsed["from_node"] == 0x22222222
+
+
+@pytest.mark.unit
+def test_parse_nodeinfo_user_from_packet_payload():
+    from src.malla.utils.nodeinfo_request import parse_nodeinfo_user_from_packet
+
+    user = mesh_pb2.User(
+        id="!22222222",
+        long_name="Payload Node",
+        short_name="PAYL",
+        hw_model=mesh_pb2.HardwareModel.RAK4631,
+        role=config_pb2.Config.DeviceConfig.Role.CLIENT,
+    )
+    packet = {
+        "fromId": "!22222222",
+        "decoded": {
+            "portnum": "NODEINFO_APP",
+            "payload": user.SerializeToString(),
+        },
+    }
+    parsed = parse_nodeinfo_user_from_packet(packet)
+    assert parsed is not None
+    assert parsed["long_name"] == "Payload Node"
+    assert parsed["short_name"] == "PAYL"
+    assert parsed["hw_model"] == "RAK4631"
+    assert parsed["role"] == "CLIENT"
+
+
+@pytest.mark.unit
+def test_request_nodeinfo_updates_identity(service, admin_db):
+    publisher = MagicMock()
+    publisher.request_nodeinfo.return_value = {
+        "id": "!22222222",
+        "long_name": "Heard Node",
+        "short_name": "HRD",
+        "hw_model": "RAK4631",
+        "role": "CLIENT",
+        "is_licensed": False,
+        "mac_address": "aa:bb:cc:dd:ee:ff",
+    }
+
+    with patch.object(service, "_get_publisher", return_value=publisher):
+        result = service.request_nodeinfo(0x22222222, timeout=1.0)
+
+    assert result.success is True
+    assert result.response["long_name"] == "Heard Node"
+    assert result.response["method"] == "nodeinfo_solicit"
+    publisher.request_nodeinfo.assert_called_once_with(
+        target_node_id=0x22222222, timeout=1.0
+    )
+    info = _read_node(0x22222222)
+    assert info["long_name"] == "Heard Node"
+    assert info["short_name"] == "HRD"
+
+
+@pytest.mark.unit
+def test_request_nodeinfo_timeout(service, admin_db):
+    publisher = MagicMock()
+    publisher.request_nodeinfo.return_value = None
+
+    with patch.object(service, "_get_publisher", return_value=publisher):
+        result = service.request_nodeinfo(0x22222222, timeout=0.1)
+
+    assert result.success is False
+    assert "NODEINFO" in (result.error or "")
+
+
+@pytest.mark.unit
+def test_request_nodeinfo_requires_tcp_or_serial(admin_db):
+    AdminService._instance = None
+    svc = AdminService()
+    svc._connection_type = AdminConnectionType.MQTT
+    svc._gateway_node_id = 0x11111111
+
+    result = svc.request_nodeinfo(0x22222222, timeout=1.0)
+    assert result.success is False
+    assert "TCP or Serial" in (result.error or "")
+
+
+@pytest.mark.unit
+def test_api_request_nodeinfo_route(service, admin_db):
+    from flask import Flask
+
+    from malla.routes.admin_routes import api_request_nodeinfo
+
+    fake = SimpleNamespace(
+        success=True,
+        error=None,
+        log_id=11,
+        response={
+            "long_name": "API Solicit",
+            "short_name": "APIS",
+            "hw_model": "RAK4631",
+            "role": "CLIENT",
+            "updated": True,
+            "method": "nodeinfo_solicit",
+        },
+    )
+
+    app = Flask(__name__)
+    with app.test_request_context(
+        "/api/admin/node/!22222222/request-nodeinfo", method="POST"
+    ):
+        with patch(
+            "malla.routes.admin_routes.get_admin_service", return_value=service
+        ):
+            with patch.object(service, "request_nodeinfo", return_value=fake) as mocked:
+                resp = api_request_nodeinfo("!22222222")
+
+    if isinstance(resp, tuple):
+        response, status = resp
+    else:
+        response, status = resp, 200
+    data = response.get_json()
+    assert status == 200
+    assert data["success"] is True
+    assert data["response"]["long_name"] == "API Solicit"
+    assert data["hex_id"] == "!22222222"
+    mocked.assert_called_once()
+    assert mocked.call_args.kwargs["target_node_id"] == 0x22222222
+
+
+@pytest.mark.unit
+def test_tcp_publisher_match_nodeinfo_completes_pending():
+    import threading
+
+    from src.malla.services.tcp_publisher import TCPPublisher
+
+    publisher = object.__new__(TCPPublisher)
+    publisher._pending_nodeinfo_requests = {}
+    publisher._pending_nodeinfo_lock = threading.Lock()
+
+    event = threading.Event()
+    response_data: dict = {}
+    publisher._pending_nodeinfo_requests[0x22222222] = {
+        "event": event,
+        "response_data": response_data,
+        "requested_at": 0,
+        "generation": 1,
+        "request_id": 0xABCD,
+        "completed": False,
+    }
+
+    packet = {
+        "from": 0x22222222,
+        "requestId": 0xABCD,
+        "decoded": {
+            "portnum": "NODEINFO_APP",
+            "requestId": 0xABCD,
+            "user": {
+                "id": "!22222222",
+                "longName": "Matched",
+                "shortName": "MTCH",
+                "hwModel": "RAK4631",
+                "role": "CLIENT",
+            },
+        },
+    }
+    assert publisher._match_and_complete_nodeinfo(packet) is True
+    assert event.is_set()
+    assert response_data["long_name"] == "Matched"

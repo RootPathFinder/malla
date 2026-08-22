@@ -204,6 +204,10 @@ class TCPPublisher:
         # Most recent good telemetry per node (for grace / last-known)
         self._telemetry_latest_by_node: dict[int, dict[str, Any]] = {}
 
+        # Pending NODEINFO solicitations (non-admin identity refresh)
+        self._pending_nodeinfo_requests: dict[int, dict[str, Any]] = {}
+        self._pending_nodeinfo_lock = threading.Lock()
+
         # Telemetry request statistics tracking
         self._telemetry_stats: dict[str, Any] = {
             "total_requests": 0,
@@ -745,6 +749,9 @@ class TCPPublisher:
             elif portnum == "TELEMETRY_APP":
                 self._match_and_complete_telemetry(packet)
 
+            elif portnum in ("NODEINFO_APP", portnums_pb2.PortNum.NODEINFO_APP):
+                self._match_and_complete_nodeinfo(packet)
+
             elif portnum == "ADMIN_APP":
                 from_node = packet.get("fromId") or packet.get("from")
                 logger.info(
@@ -1041,6 +1048,139 @@ class TCPPublisher:
             if age > max_age_s:
                 return None
             return dict(cached)
+
+    def _match_and_complete_nodeinfo(self, packet: dict[str, Any]) -> bool:
+        """Complete a pending NODEINFO solicit if this packet matches."""
+        from ..utils.nodeinfo_request import (
+            normalize_node_id,
+            parse_nodeinfo_user_from_packet,
+        )
+
+        parsed = parse_nodeinfo_user_from_packet(packet)
+        if not parsed:
+            return False
+
+        from_node = parsed.get("from_node") or normalize_node_id(
+            packet.get("from") or packet.get("fromId")
+        )
+        if from_node is None:
+            return False
+
+        decoded = packet.get("decoded") or {}
+        request_id = self._normalize_request_id(
+            packet.get("requestId") or decoded.get("requestId")
+        )
+
+        with self._pending_nodeinfo_lock:
+            pending = self._pending_nodeinfo_requests.get(from_node)
+            if not pending:
+                # Also allow match by request id across pending entries
+                if request_id is not None:
+                    for node_id, entry in self._pending_nodeinfo_requests.items():
+                        if entry.get("request_id") == request_id:
+                            pending = entry
+                            from_node = node_id
+                            break
+            if not pending or pending.get("completed"):
+                return False
+
+            pending["response_data"].clear()
+            pending["response_data"].update(parsed)
+            pending["response_data"]["packet"] = packet
+            pending["completed"] = True
+            pending["event"].set()
+            logger.info(
+                "NODEINFO response matched pending solicit for !%08x (request_id=%s)",
+                from_node,
+                request_id,
+            )
+            return True
+
+    def request_nodeinfo(
+        self,
+        target_node_id: int,
+        timeout: float = 30.0,
+    ) -> dict[str, Any] | None:
+        """
+        Solicit NODEINFO from a remote node (no admin key required).
+
+        Sends a directed NODEINFO_APP packet with wantResponse and waits for
+        the node's reply. Best-effort: firmware may throttle replies.
+        """
+        from meshtastic import mesh_pb2
+
+        if not self.ensure_healthy_connection():
+            logger.error("Cannot request nodeinfo: connection unhealthy")
+            return None
+        if self._interface is None:
+            return None
+
+        target_node_id = int(target_node_id) & 0xFFFFFFFF
+        response_event = threading.Event()
+        response_data: dict[str, Any] = {}
+        generation = time.time_ns()
+
+        with self._pending_nodeinfo_lock:
+            self._pending_nodeinfo_requests[target_node_id] = {
+                "event": response_event,
+                "response_data": response_data,
+                "requested_at": time.time(),
+                "generation": generation,
+                "request_id": None,
+                "completed": False,
+            }
+
+        try:
+            user = mesh_pb2.User()
+            mesh_packet = self._interface.sendData(
+                data=user,
+                destinationId=target_node_id,
+                portNum=portnums_pb2.PortNum.NODEINFO_APP,
+                wantAck=False,
+                wantResponse=True,
+            )
+            request_id = self._normalize_request_id(getattr(mesh_packet, "id", None))
+            with self._pending_nodeinfo_lock:
+                pending = self._pending_nodeinfo_requests.get(target_node_id)
+                if pending and pending.get("generation") == generation:
+                    pending["request_id"] = request_id
+
+            logger.info(
+                "Sent NODEINFO solicit to !%08x (request_id=%s)",
+                target_node_id,
+                request_id,
+            )
+            self._last_activity_time = time.time()
+
+            if not response_event.wait(timeout=timeout):
+                logger.warning(
+                    "NODEINFO solicit timed out for !%08x after %.1fs",
+                    target_node_id,
+                    timeout,
+                )
+                return None
+
+            with self._pending_nodeinfo_lock:
+                pending = self._pending_nodeinfo_requests.get(target_node_id)
+                if not pending or pending.get("generation") != generation:
+                    return None
+                result = dict(pending.get("response_data") or {})
+
+            # Drop raw packet from returned payload
+            result.pop("packet", None)
+            if not result.get("long_name") and not result.get("short_name"):
+                # Still useful if hw/role present
+                if not result.get("hw_model") and not result.get("role"):
+                    return None
+            return result
+        except Exception as e:
+            logger.error(f"NODEINFO solicit failed for !{target_node_id:08x}: {e}")
+            return None
+        finally:
+            with self._pending_nodeinfo_lock:
+                pending = self._pending_nodeinfo_requests.get(target_node_id)
+                if pending and pending.get("generation") == generation:
+                    self._pending_nodeinfo_requests.pop(target_node_id, None)
 
     def get_response(
         self, packet_id: int, timeout: float = 30.0
