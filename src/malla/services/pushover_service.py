@@ -113,10 +113,10 @@ def subscription_matches(
         if not isinstance(sub, dict):
             continue
         try:
-            sub_node = sub.get("node_id")
-            if sub_node is None and sub.get("node_hex"):
-                sub_node = int(str(sub["node_hex"]).lstrip("!"), 16)
-            if int(sub_node) != int(node_id):
+            raw_node = sub.get("node_id")
+            if raw_node is None and sub.get("node_hex"):
+                raw_node = int(str(sub["node_hex"]).lstrip("!"), 16)
+            if raw_node is None or int(raw_node) != int(node_id):
                 continue
         except (TypeError, ValueError):
             continue
