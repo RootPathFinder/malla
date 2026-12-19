@@ -194,6 +194,85 @@ def update_preference(key: str):
 
 
 # ============================================================================
+# Pushover (per-user)
+# ============================================================================
+
+
+def _pushover_view(prefs: dict) -> dict:
+    from ..services import pushover_service as ps
+
+    return {
+        "server_configured": bool(ps.get_app_token()),
+        "enabled": bool(prefs.get(ps.PREF_ENABLED)),
+        "user_key_masked": ps.mask_key(prefs.get(ps.PREF_USER_KEY)),
+        "has_user_key": bool(prefs.get(ps.PREF_USER_KEY)),
+        "device": prefs.get(ps.PREF_DEVICE) or "",
+        "priority": prefs.get(ps.PREF_PRIORITY, 0),
+        "cooldown_secs": prefs.get(ps.PREF_COOLDOWN, ps.DEFAULT_COOLDOWN_SECS),
+        "notify_cleared": bool(prefs.get(ps.PREF_ON_CLEARED)),
+    }
+
+
+@auth_bp.route("/api/pushover", methods=["GET"])
+@login_required
+def get_pushover():
+    """Current user's Pushover settings (user key masked)."""
+    return jsonify(_pushover_view(AuthService.get_user_preferences(current_user.id)))
+
+
+@auth_bp.route("/api/pushover", methods=["POST"])
+@login_required
+def set_pushover():
+    """Update Pushover settings. Omit ``user_key`` to keep the stored one."""
+    from ..services import pushover_service as ps
+
+    data = request.get_json(silent=True) or {}
+    prefs = AuthService.get_user_preferences(current_user.id)
+    if "enabled" in data:
+        prefs[ps.PREF_ENABLED] = bool(data["enabled"])
+    if data.get("user_key"):
+        prefs[ps.PREF_USER_KEY] = str(data["user_key"]).strip()
+    if data.get("clear_user_key"):
+        prefs.pop(ps.PREF_USER_KEY, None)
+        prefs[ps.PREF_ENABLED] = False
+    if "device" in data:
+        prefs[ps.PREF_DEVICE] = str(data["device"] or "").strip()
+    if "priority" in data:
+        try:
+            prefs[ps.PREF_PRIORITY] = max(-1, min(1, int(data["priority"])))
+        except (TypeError, ValueError):
+            return jsonify({"error": "Invalid priority"}), 400
+    if "cooldown_secs" in data:
+        try:
+            prefs[ps.PREF_COOLDOWN] = max(0, min(3600, int(data["cooldown_secs"])))
+        except (TypeError, ValueError):
+            return jsonify({"error": "Invalid cooldown"}), 400
+    if "notify_cleared" in data:
+        prefs[ps.PREF_ON_CLEARED] = bool(data["notify_cleared"])
+    if prefs.get(ps.PREF_ENABLED) and not prefs.get(ps.PREF_USER_KEY):
+        return jsonify({"error": "Enter your Pushover user key first"}), 400
+    if not AuthService.set_user_preferences(current_user.id, prefs):
+        return jsonify({"error": "Failed to save"}), 500
+    return jsonify({"success": True, **_pushover_view(prefs)})
+
+
+@auth_bp.route("/api/pushover/test", methods=["POST"])
+@login_required
+def test_pushover():
+    """Send a test message to the current user."""
+    from ..services import pushover_service as ps
+
+    prefs = AuthService.get_user_preferences(current_user.id)
+    ok, detail = ps.send_pushover(
+        prefs.get(ps.PREF_USER_KEY) or "",
+        "Malla test",
+        "Pushover is working for your Malla account.",
+        device=prefs.get(ps.PREF_DEVICE) or None,
+    )
+    return jsonify({"success": ok, "detail": detail}), (200 if ok else 400)
+
+
+# ============================================================================
 # User Management Routes (Admin Only)
 # ============================================================================
 

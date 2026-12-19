@@ -924,6 +924,15 @@ def log_packet_to_database(
         conn.commit()
         conn.close()
 
+    # Per-user Pushover alerts for detection sensors (after db_lock released)
+    if portnum == 10 and processed_successfully:
+        try:
+            from .services.pushover_service import notify_detection_packet
+
+            notify_detection_packet(from_node_id, portnum, raw_payload)
+        except Exception as e:
+            logging.debug(f"Pushover hook failed: {e}")
+
 
 def get_packet_history(
     limit: int = 100, node_id: int | None = None, portnum: int | None = None

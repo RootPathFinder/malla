@@ -215,6 +215,105 @@
                 </div>
             </div>
 
+            <!-- Pushover -->
+            <div class="card mt-4" id="pushoverCard">
+                <div class="card-header d-flex justify-content-between align-items-center">
+                    <h5 class="mb-0"><i class="bi bi-phone-vibrate me-2"></i>Pushover</h5>
+                    <span class="badge bg-secondary" id="pushoverServerBadge">…</span>
+                </div>
+                <div class="card-body">
+                    <p class="text-muted small">
+                        Push detection alerts to your phone via Pushover, even when no tab is open.
+                        Uses the sensors you subscribed to above.
+                    </p>
+                    <div class="form-check form-switch mb-3">
+                        <input class="form-check-input" type="checkbox" id="pushoverEnabled">
+                        <label class="form-check-label" for="pushoverEnabled">Enable Pushover alerts</label>
+                    </div>
+                    <div class="mb-2">
+                        <label class="form-label" for="pushoverUserKey">Pushover user key</label>
+                        <input type="password" class="form-control" id="pushoverUserKey" autocomplete="off" placeholder="">
+                        <div class="form-text" id="pushoverKeyHint"></div>
+                    </div>
+                    <div class="row g-2 mb-2">
+                        <div class="col-md-4">
+                            <label class="form-label" for="pushoverDevice">Device (optional)</label>
+                            <input type="text" class="form-control" id="pushoverDevice">
+                        </div>
+                        <div class="col-md-4">
+                            <label class="form-label" for="pushoverPriority">Priority</label>
+                            <select class="form-select" id="pushoverPriority">
+                                <option value="-1">Low</option>
+                                <option value="0">Normal</option>
+                                <option value="1">High</option>
+                            </select>
+                        </div>
+                        <div class="col-md-4">
+                            <label class="form-label" for="pushoverCooldown">Cooldown (sec)</label>
+                            <input type="number" min="0" max="3600" class="form-control" id="pushoverCooldown">
+                        </div>
+                    </div>
+                    <div class="form-check mb-3">
+                        <input class="form-check-input" type="checkbox" id="pushoverCleared">
+                        <label class="form-check-label" for="pushoverCleared">Also notify when the sensor clears</label>
+                    </div>
+                    <div class="d-flex gap-2">
+                        <button type="button" class="btn btn-primary btn-sm" id="pushoverSaveBtn">Save</button>
+                        <button type="button" class="btn btn-outline-secondary btn-sm" id="pushoverTestBtn">Send test</button>
+                    </div>
+                    <div id="pushoverStatus" class="alert d-none py-2 small mt-3" role="alert"></div>
+                </div>
+            </div>
+            <script>
+            (function () {
+                const $ = (id) => document.getElementById(id);
+                function status(type, msg) {
+                    const el = $('pushoverStatus');
+                    el.className = `alert alert-${type} py-2 small mt-3`;
+                    el.textContent = msg;
+                }
+                function render(s) {
+                    $('pushoverServerBadge').textContent = s.server_configured ? 'Server ready' : 'Server token missing';
+                    $('pushoverServerBadge').className = 'badge ' + (s.server_configured ? 'bg-success' : 'bg-warning text-dark');
+                    $('pushoverEnabled').checked = !!s.enabled;
+                    $('pushoverDevice').value = s.device || '';
+                    $('pushoverPriority').value = String(s.priority ?? 0);
+                    $('pushoverCooldown').value = s.cooldown_secs ?? 60;
+                    $('pushoverCleared').checked = !!s.notify_cleared;
+                    $('pushoverUserKey').value = '';
+                    $('pushoverKeyHint').textContent = s.has_user_key
+                        ? `Saved key: ${s.user_key_masked}. Leave blank to keep it.` : 'No key saved.';
+                }
+                async function load() {
+                    try { render(await (await fetch('/api/pushover')).json()); }
+                    catch (e) { status('danger', 'Failed to load Pushover settings'); }
+                }
+                $('pushoverSaveBtn').addEventListener('click', async () => {
+                    const body = {
+                        enabled: $('pushoverEnabled').checked,
+                        device: $('pushoverDevice').value,
+                        priority: $('pushoverPriority').value,
+                        cooldown_secs: $('pushoverCooldown').value,
+                        notify_cleared: $('pushoverCleared').checked,
+                    };
+                    const key = $('pushoverUserKey').value.trim();
+                    if (key) body.user_key = key;
+                    const r = await fetch('/api/pushover', {
+                        method: 'POST', headers: {'Content-Type': 'application/json'},
+                        body: JSON.stringify(body),
+                    });
+                    const j = await r.json();
+                    if (r.ok) { render(j); status('success', 'Saved'); } else { status('danger', j.error || 'Save failed'); }
+                });
+                $('pushoverTestBtn').addEventListener('click', async () => {
+                    const r = await fetch('/api/pushover/test', {method: 'POST'});
+                    const j = await r.json();
+                    status(j.success ? 'success' : 'danger', j.success ? 'Test sent' : (j.detail || 'Test failed'));
+                });
+                load();
+            })();
+            </script>
+
             {% if user.is_admin() %}
             <!-- Admin Quick Links -->
             <div class="card mt-4">

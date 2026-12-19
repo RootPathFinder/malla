@@ -72,6 +72,9 @@ class AppConfig:
     admin_auto_connect: bool = False  # Auto-connect to TCP on startup
     bot_auto_start: bool = False  # Auto-start bot on startup
 
+    # Pushover application token (shared; each user supplies their own user key)
+    pushover_app_token: str | None = None
+
     # Internal attribute to remember the source file used
     _config_path: Path | None = field(default=None, repr=False, compare=False)
 
