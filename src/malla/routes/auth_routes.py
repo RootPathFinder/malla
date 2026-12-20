@@ -204,6 +204,8 @@ def _pushover_view(prefs: dict) -> dict:
     return {
         "server_configured": bool(ps.get_app_token()),
         "enabled": bool(prefs.get(ps.PREF_ENABLED)),
+        "app_token_masked": ps.mask_key(prefs.get(ps.PREF_APP_TOKEN)),
+        "has_app_token": bool(prefs.get(ps.PREF_APP_TOKEN)),
         "user_key_masked": ps.mask_key(prefs.get(ps.PREF_USER_KEY)),
         "has_user_key": bool(prefs.get(ps.PREF_USER_KEY)),
         "device": prefs.get(ps.PREF_DEVICE) or "",
@@ -223,13 +225,17 @@ def get_pushover():
 @auth_bp.route("/api/pushover", methods=["POST"])
 @login_required
 def set_pushover():
-    """Update Pushover settings. Omit ``user_key`` to keep the stored one."""
+    """Update Pushover settings. Omit ``app_token``/``user_key`` to keep stored ones."""
     from ..services import pushover_service as ps
 
     data = request.get_json(silent=True) or {}
     prefs = AuthService.get_user_preferences(current_user.id)
     if "enabled" in data:
         prefs[ps.PREF_ENABLED] = bool(data["enabled"])
+    if data.get("app_token"):
+        prefs[ps.PREF_APP_TOKEN] = str(data["app_token"]).strip()
+    if data.get("clear_app_token"):
+        prefs.pop(ps.PREF_APP_TOKEN, None)
     if data.get("user_key"):
         prefs[ps.PREF_USER_KEY] = str(data["user_key"]).strip()
     if data.get("clear_user_key"):
@@ -249,8 +255,13 @@ def set_pushover():
             return jsonify({"error": "Invalid cooldown"}), 400
     if "notify_cleared" in data:
         prefs[ps.PREF_ON_CLEARED] = bool(data["notify_cleared"])
-    if prefs.get(ps.PREF_ENABLED) and not prefs.get(ps.PREF_USER_KEY):
-        return jsonify({"error": "Enter your Pushover user key first"}), 400
+    if prefs.get(ps.PREF_ENABLED):
+        if not prefs.get(ps.PREF_USER_KEY):
+            return jsonify({"error": "Enter your Pushover user key first"}), 400
+        if not ps.resolve_app_token(prefs):
+            return jsonify(
+                {"error": "Enter your Pushover application token first"}
+            ), 400
     if not AuthService.set_user_preferences(current_user.id, prefs):
         return jsonify({"error": "Failed to save"}), 500
     return jsonify({"success": True, **_pushover_view(prefs)})
@@ -268,6 +279,7 @@ def test_pushover():
         "Malla test",
         "Pushover is working for your Malla account.",
         device=prefs.get(ps.PREF_DEVICE) or None,
+        app_token=ps.resolve_app_token(prefs),
     )
     return jsonify({"success": ok, "detail": detail}), (200 if ok else 400)
 

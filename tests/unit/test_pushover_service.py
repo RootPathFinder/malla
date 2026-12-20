@@ -22,6 +22,7 @@ def _reset():
 def _prefs(**over):
     base = {
         ps.PREF_ENABLED: True,
+        ps.PREF_APP_TOKEN: "apptok123456",
         ps.PREF_USER_KEY: "ukey123456",
         "detection_notification_subscriptions": [
             {"node_id": NODE, "sensor_name": "driveway"}
@@ -45,7 +46,9 @@ class TestMatching:
         assert ps.subscription_matches(subs, NODE, "Driveway")
         assert not ps.subscription_matches(subs, NODE, "garage")
         assert not ps.subscription_matches(subs, NODE + 1, "driveway")
-        assert ps.subscription_matches([{"node_id": NODE, "sensor_name": "*"}], NODE, "x")
+        assert ps.subscription_matches(
+            [{"node_id": NODE, "sensor_name": "*"}], NODE, "x"
+        )
         assert not ps.subscription_matches(None, NODE, "x")
 
 
@@ -55,7 +58,25 @@ class TestDispatch:
         n, sent = _run([(1, _prefs())])
         assert n == 1
         assert sent[0]["user_key"] == "ukey123456"
+        assert sent[0]["app_token"] == "apptok123456"
         assert "driveway detected" in sent[0]["title"]
+
+    def test_each_user_uses_own_app_token(self):
+        users = [
+            (1, _prefs()),
+            (2, _prefs(**{ps.PREF_APP_TOKEN: "othertok9999", ps.PREF_USER_KEY: "u2"})),
+        ]
+        _, sent = _run(users)
+        assert {s["app_token"] for s in sent} == {"apptok123456", "othertok9999"}
+
+    def test_missing_app_token_skipped_unless_server_fallback(self):
+        users = [(1, _prefs(**{ps.PREF_APP_TOKEN: ""}))]
+        with patch.object(ps, "get_app_token", return_value=None):
+            assert _run(users)[0] == 0
+        ps._last_sent.clear()
+        with patch.object(ps, "get_app_token", return_value="servertok"):
+            n, sent = _run(users)
+        assert n == 1 and sent[0]["app_token"] == "servertok"
 
     def test_skips_disabled_or_no_key_or_unsubscribed(self):
         users = [
@@ -111,3 +132,61 @@ class TestSend:
     def test_mask_key(self):
         assert ps.mask_key("abcdefghijkl").endswith("ijkl")
         assert "abcdefghijkl" not in ps.mask_key("abcdefghijkl")
+
+
+@pytest.mark.unit
+class TestPushoverRoutes:
+    def test_saves_per_user_token_and_masks(self, operator_client):
+        r = operator_client.post(
+            "/api/pushover",
+            json={
+                "enabled": True,
+                "app_token": "apptokABCDEFGH",
+                "user_key": "userkeyABCDEFGH",
+            },
+        )
+        assert r.status_code == 200
+        body = r.get_json()
+        assert body["has_app_token"] and body["has_user_key"]
+        assert "apptokABCDEFGH" not in r.get_data(as_text=True)
+        assert "userkeyABCDEFGH" not in r.get_data(as_text=True)
+
+        # Blank fields keep stored values
+        r = operator_client.post("/api/pushover", json={"enabled": True, "priority": 1})
+        assert r.status_code == 200 and r.get_json()["has_app_token"]
+
+    def test_profile_page_has_sensor_dropdown_and_pushover_fields(
+        self, operator_client
+    ):
+        html = operator_client.get("/profile").get_data(as_text=True)
+        for element_id in (
+            'id="notifySensorSelect"',
+            'id="notifySensorAddBtn"',
+            'id="pushoverAppToken"',
+            'id="pushoverUserKey"',
+        ):
+            assert element_id in html
+        assert "/api/detection-sensors/catalog?hours=720" in html
+
+    def test_enable_requires_app_token(self, operator_client):
+        with patch(
+            "src.malla.services.pushover_service.get_app_token", return_value=None
+        ):
+            r = operator_client.post(
+                "/api/pushover", json={"enabled": True, "user_key": "userkeyABCDEFGH"}
+            )
+        assert r.status_code == 400
+        assert "application token" in r.get_json()["error"]
+
+    def test_test_endpoint_uses_user_token(self, operator_client):
+        operator_client.post(
+            "/api/pushover",
+            json={"app_token": "apptokABCDEFGH", "user_key": "userkeyABCDEFGH"},
+        )
+        with patch(
+            "src.malla.services.pushover_service.send_pushover",
+            return_value=(True, "sent"),
+        ) as m:
+            r = operator_client.post("/api/pushover/test")
+        assert r.status_code == 200
+        assert m.call_args.kwargs["app_token"] == "apptokABCDEFGH"

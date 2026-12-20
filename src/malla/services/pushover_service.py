@@ -1,7 +1,8 @@
 """Per-user Pushover delivery for detection-sensor alerts.
 
-Users store ``pushover_*`` keys in their preferences. The application token is
-server-wide (``pushover_app_token`` / ``MALLA_PUSHOVER_APP_TOKEN``).
+Users store ``pushover_*`` keys in their preferences, including their own
+Pushover application token. A server-wide token (``pushover_app_token`` /
+``MALLA_PUSHOVER_APP_TOKEN``) is an optional fallback for users without one.
 """
 
 from __future__ import annotations
@@ -29,6 +30,7 @@ DEFAULT_COOLDOWN_SECS = 60
 MAX_EVENT_AGE_SECS = 120
 
 PREF_ENABLED = "pushover_enabled"
+PREF_APP_TOKEN = "pushover_app_token"
 PREF_USER_KEY = "pushover_user_key"
 PREF_DEVICE = "pushover_device"
 PREF_PRIORITY = "pushover_priority"
@@ -47,6 +49,14 @@ def get_app_token() -> str | None:
 
     token = getattr(get_config(), "pushover_app_token", None)
     return token.strip() if isinstance(token, str) and token.strip() else None
+
+
+def resolve_app_token(prefs: dict) -> str | None:
+    """User's own app token, else the server fallback."""
+    token = prefs.get(PREF_APP_TOKEN)
+    if isinstance(token, str) and token.strip():
+        return token.strip()
+    return get_app_token()
 
 
 def mask_key(key: str | None) -> str:
@@ -69,7 +79,7 @@ def send_pushover(
     """Send one message. Never raises; returns (ok, detail)."""
     token = app_token or get_app_token()
     if not token:
-        return False, "Pushover app token is not configured on the server"
+        return False, "Missing Pushover application token"
     if not user_key:
         return False, "Missing Pushover user key"
     fields: dict[str, Any] = {
@@ -102,9 +112,7 @@ def send_pushover(
         return False, str(e)
 
 
-def subscription_matches(
-    subscriptions: Any, node_id: int, sensor_name: str
-) -> bool:
+def subscription_matches(subscriptions: Any, node_id: int, sensor_name: str) -> bool:
     """Same rules as detection-notifications.js: node match, sensor or ``*``."""
     if not isinstance(subscriptions, list):
         return False
@@ -189,9 +197,6 @@ def dispatch_detection_event(
     kind = parsed["event_kind"]
     if kind not in ("trip", "cleared") or not parsed["sensor_name"]:
         return 0
-    if not get_app_token() and users is None:
-        return 0
-
     if users is None:
         from .auth_service import AuthService
 
@@ -202,6 +207,9 @@ def dispatch_detection_event(
     sent = 0
     for user_id, prefs in users:
         if not prefs.get(PREF_ENABLED) or not prefs.get(PREF_USER_KEY):
+            continue
+        app_token = resolve_app_token(prefs)
+        if not app_token:
             continue
         if kind == "cleared" and not prefs.get(PREF_ON_CLEARED):
             continue
@@ -225,6 +233,7 @@ def dispatch_detection_event(
         _enqueue(
             {
                 "user_key": prefs[PREF_USER_KEY],
+                "app_token": app_token,
                 "title": title,
                 "message": body,
                 "priority": priority,

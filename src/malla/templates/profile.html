@@ -198,18 +198,22 @@
                     </div>
                     <div id="notifyStatusAlert" class="alert d-none py-2 small" role="alert"></div>
 
-                    <div class="mb-2 d-flex justify-content-between align-items-center">
-                        <label class="form-label mb-0">Subscribe to sensors</label>
-                        <div class="form-check">
-                            <input class="form-check-input" type="checkbox" id="notifySelectAllNodeSensors">
-                            <label class="form-check-label small" for="notifySelectAllNodeSensors">Also offer “all sensors on node”</label>
-                        </div>
+                    <label class="form-label" for="notifySensorSelect">Subscribe to a sensor</label>
+                    <div class="input-group mb-2">
+                        <select class="form-select" id="notifySensorSelect" disabled>
+                            <option value="">Loading sensors…</option>
+                        </select>
+                        <button type="button" class="btn btn-primary" id="notifySensorAddBtn" disabled>
+                            <i class="bi bi-plus-lg"></i> Add
+                        </button>
                     </div>
+                    <label class="form-label mt-2 mb-1">Subscribed sensors</label>
                     <div id="notifySensorCatalog" class="border rounded p-2" style="max-height: 320px; overflow-y: auto;">
-                        <div class="text-muted small text-center py-3">Loading sensors…</div>
+                        <div class="text-muted small text-center py-3">Loading…</div>
                     </div>
                     <div class="form-text mt-2">
-                        Select specific node + sensor name pairs.
+                        Pick a sensor seen on the mesh in the last 30 days, or “All sensors” on a node.
+                        These subscriptions drive both browser and Pushover alerts.
                         On iPhone/iPad, Chrome cannot show system notifications — use Safari → Share → Add to Home Screen for background alerts.
                     </div>
                 </div>
@@ -224,11 +228,18 @@
                 <div class="card-body">
                     <p class="text-muted small">
                         Push detection alerts to your phone via Pushover, even when no tab is open.
-                        Uses the sensors you subscribed to above.
+                        Uses the sensors you subscribed to above. Create an application at
+                        <a href="https://pushover.net/apps/build" target="_blank" rel="noopener">pushover.net/apps/build</a>
+                        to get an application token; your user key is on your Pushover dashboard.
                     </p>
                     <div class="form-check form-switch mb-3">
                         <input class="form-check-input" type="checkbox" id="pushoverEnabled">
                         <label class="form-check-label" for="pushoverEnabled">Enable Pushover alerts</label>
+                    </div>
+                    <div class="mb-2">
+                        <label class="form-label" for="pushoverAppToken">Pushover application token</label>
+                        <input type="password" class="form-control" id="pushoverAppToken" autocomplete="off">
+                        <div class="form-text" id="pushoverTokenHint"></div>
                     </div>
                     <div class="mb-2">
                         <label class="form-label" for="pushoverUserKey">Pushover user key</label>
@@ -273,8 +284,13 @@
                     el.textContent = msg;
                 }
                 function render(s) {
-                    $('pushoverServerBadge').textContent = s.server_configured ? 'Server ready' : 'Server token missing';
-                    $('pushoverServerBadge').className = 'badge ' + (s.server_configured ? 'bg-success' : 'bg-warning text-dark');
+                    const ready = (s.has_app_token || s.server_configured) && s.has_user_key;
+                    $('pushoverServerBadge').textContent = ready ? 'Configured' : 'Not configured';
+                    $('pushoverServerBadge').className = 'badge ' + (ready ? 'bg-success' : 'bg-secondary');
+                    $('pushoverAppToken').value = '';
+                    $('pushoverTokenHint').textContent = s.has_app_token
+                        ? `Saved token: ${s.app_token_masked}. Leave blank to keep it.`
+                        : (s.server_configured ? 'No token saved; using the server default.' : 'No token saved.');
                     $('pushoverEnabled').checked = !!s.enabled;
                     $('pushoverDevice').value = s.device || '';
                     $('pushoverPriority').value = String(s.priority ?? 0);
@@ -296,6 +312,8 @@
                         cooldown_secs: $('pushoverCooldown').value,
                         notify_cleared: $('pushoverCleared').checked,
                     };
+                    const token = $('pushoverAppToken').value.trim();
+                    if (token) body.app_token = token;
                     const key = $('pushoverUserKey').value.trim();
                     if (key) body.user_key = key;
                     const r = await fetch('/api/pushover', {
@@ -471,87 +489,115 @@
         return subscriptions.some(s => subKey(s) === key);
     }
 
-    function renderCatalog() {
-        const box = document.getElementById('notifySensorCatalog');
-        if (!box) return;
-        if (!catalog.length) {
-            box.innerHTML = '<div class="text-muted small text-center py-3">No detection sensors seen in the last 7 days.</div>';
-            return;
+    function nodePrimaryName(entry) {
+        const longName = (entry.long_name || '').trim();
+        if (longName) return longName;
+        // Prefer uncombined label; strip trailing " (short)" from server display names
+        const display = (entry.node_name || '').trim();
+        const shortName = (entry.short_name || '').trim();
+        if (display && shortName && display.endsWith(`(${shortName})`)) {
+            return display.slice(0, -(shortName.length + 3)).trim();
         }
-        const includeNodeAll = !!document.getElementById('notifySelectAllNodeSensors')?.checked;
+        return display || shortName || entry.node_hex || 'Node';
+    }
+
+    function nodeShortName(entry) {
+        const shortName = (entry.short_name || '').trim();
+        if (shortName) return shortName;
+        const hex = String(entry.node_hex || '').replace(/^!/, '');
+        if (hex.length >= 4) return hex.slice(-4);
+        if (entry.node_id != null) {
+            return Number(entry.node_id).toString(16).padStart(8, '0').slice(-4);
+        }
+        return '';
+    }
+
+    function shortBadgeHtml(entry) {
+        const shortName = nodeShortName(entry);
+        if (!shortName) return '';
+        return `<span class="node-short-badge" title="Short name">${escapeHtml(shortName)}</span>`;
+    }
+
+    function catalogEntryFor(nodeId) {
+        return catalog.find(c => Number(c.node_id) === Number(nodeId)) || null;
+    }
+
+    function subLabel(sub) {
+        const entry = catalogEntryFor(sub.node_id);
+        const hex = sub.node_hex || (entry && entry.node_hex)
+            || ('!' + Number(sub.node_id).toString(16).padStart(8, '0'));
+        const nodeName = entry ? nodePrimaryName(entry) : hex;
+        const sensor = (sub.sensor_name && sub.sensor_name !== '*') ? sub.sensor_name : 'All sensors';
+        return { sensor, nodeName, hex, entry };
+    }
+
+    function renderSensorSelect() {
+        const select = document.getElementById('notifySensorSelect');
+        const addBtn = document.getElementById('notifySensorAddBtn');
+        if (!select) return;
         const byNode = new Map();
         for (const s of catalog) {
             if (!byNode.has(s.node_id)) byNode.set(s.node_id, []);
             byNode.get(s.node_id).push(s);
         }
-
-        function nodePrimaryName(entry) {
-            const longName = (entry.long_name || '').trim();
-            if (longName) return longName;
-            // Prefer uncombined label; strip trailing " (short)" from server display names
-            const display = (entry.node_name || '').trim();
-            const shortName = (entry.short_name || '').trim();
-            if (display && shortName && display.endsWith(`(${shortName})`)) {
-                return display.slice(0, -(shortName.length + 3)).trim();
-            }
-            return display || shortName || entry.node_hex || 'Node';
-        }
-
-        function nodeShortName(entry) {
-            const shortName = (entry.short_name || '').trim();
-            if (shortName) return shortName;
-            const hex = String(entry.node_hex || '').replace(/^!/, '');
-            if (hex.length >= 4) return hex.slice(-4);
-            if (entry.node_id != null) {
-                return Number(entry.node_id).toString(16).padStart(8, '0').slice(-4);
-            }
-            return '';
-        }
-
-        function shortBadgeHtml(entry) {
-            const shortName = nodeShortName(entry);
-            if (!shortName) return '';
-            return `<span class="node-short-badge" title="Short name">${escapeHtml(shortName)}</span>`;
-        }
-
         let html = '';
+        let available = 0;
         for (const [nodeId, sensors] of byNode.entries()) {
-            const nodeName = nodePrimaryName(sensors[0]);
-            const nodeHex = sensors[0].node_hex;
-            const shortHtml = shortBadgeHtml(sensors[0]);
-            if (includeNodeAll) {
-                const checked = isChecked(nodeId, '*') ? 'checked' : '';
-                html += `
-                <label class="notify-sensor-row">
-                    <input class="form-check-input mt-1 notify-sub-check" type="checkbox" ${checked}
-                           data-node-id="${nodeId}" data-node-hex="${nodeHex}" data-sensor-name="*">
-                    <span>
-                        <strong>${escapeHtml(nodeName)}</strong>${shortHtml}
-                        <span class="badge bg-primary ms-1">all sensors</span>
-                        <div class="text-muted small">${escapeHtml(nodeHex)}</div>
-                    </span>
-                </label>`;
+            const first = sensors[0];
+            const short = nodeShortName(first);
+            const groupLabel = nodePrimaryName(first) + (short ? ` (${short})` : '');
+            html += `<optgroup label="${escapeHtml(groupLabel)}">`;
+            const options = [
+                ...sensors.map(s => ({ sensor: s.sensor_name, label: `${s.sensor_name} · ${s.event_count} hits` })),
+                { sensor: '*', label: 'All sensors on this node' },
+            ];
+            for (const opt of options) {
+                const taken = isChecked(nodeId, opt.sensor);
+                if (!taken) available++;
+                html += `<option value="${escapeHtml(JSON.stringify({ node_id: Number(nodeId), node_hex: first.node_hex, sensor_name: opt.sensor }))}"${taken ? ' disabled' : ''}>`
+                    + `${escapeHtml(opt.label)}${taken ? ' (subscribed)' : ''}</option>`;
             }
-            for (const s of sensors) {
-                const checked = isChecked(s.node_id, s.sensor_name) ? 'checked' : '';
-                const sensorNodeName = nodePrimaryName(s);
-                const sensorShort = shortBadgeHtml(s);
-                html += `
-                <label class="notify-sensor-row">
-                    <input class="form-check-input mt-1 notify-sub-check" type="checkbox" ${checked}
-                           data-node-id="${s.node_id}" data-node-hex="${s.node_hex}"
-                           data-sensor-name="${escapeHtml(s.sensor_name)}">
-                    <span>
-                        <strong>${escapeHtml(s.sensor_name)}</strong>${sensorShort}
-                        <div class="text-muted small">${escapeHtml(sensorNodeName)} · ${escapeHtml(s.node_hex)} · ${s.event_count} hits</div>
-                    </span>
-                </label>`;
-            }
+            html += '</optgroup>';
         }
-        box.innerHTML = html;
-        box.querySelectorAll('.notify-sub-check').forEach(el => {
-            el.addEventListener('change', onSubscriptionToggle);
+        if (!catalog.length) {
+            select.innerHTML = '<option value="">No detection sensors seen in the last 30 days</option>';
+        } else {
+            select.innerHTML = `<option value="">Choose a sensor…</option>` + html;
+        }
+        select.disabled = !catalog.length || available === 0;
+        if (addBtn) addBtn.disabled = true;
+    }
+
+    function renderSubscriptions() {
+        const box = document.getElementById('notifySensorCatalog');
+        if (!box) return;
+        if (!subscriptions.length) {
+            box.innerHTML = '<div class="text-muted small text-center py-3">No sensors subscribed yet.</div>';
+            return;
+        }
+        box.innerHTML = subscriptions.map((sub, i) => {
+            const { sensor, nodeName, hex, entry } = subLabel(sub);
+            const badge = entry ? shortBadgeHtml(entry) : '';
+            const stale = entry ? '' : ' <span class="badge bg-warning text-dark ms-1">not seen recently</span>';
+            return `
+            <div class="notify-sensor-row d-flex justify-content-between align-items-center">
+                <span>
+                    <strong>${escapeHtml(sensor)}</strong>${badge}${stale}
+                    <div class="text-muted small">${escapeHtml(nodeName)} · ${escapeHtml(hex)}</div>
+                </span>
+                <button type="button" class="btn btn-sm btn-outline-danger notify-sub-remove" data-index="${i}" title="Remove">
+                    <i class="bi bi-x-lg"></i>
+                </button>
+            </div>`;
+        }).join('');
+        box.querySelectorAll('.notify-sub-remove').forEach(el => {
+            el.addEventListener('click', () => removeSubscription(Number(el.dataset.index)));
         });
+    }
+
+    function renderCatalog() {
+        renderSensorSelect();
+        renderSubscriptions();
     }
 
     function escapeHtml(value) {
@@ -562,30 +608,39 @@
             .replace(/"/g, '&quot;');
     }
 
-    async function onSubscriptionToggle() {
-        const checks = document.querySelectorAll('.notify-sub-check:checked');
-        const next = [];
-        checks.forEach(el => {
-            next.push({
-                node_id: Number(el.dataset.nodeId),
-                node_hex: el.dataset.nodeHex,
-                sensor_name: el.dataset.sensorName || '*',
-            });
-        });
+    async function addSelectedSubscription() {
+        const select = document.getElementById('notifySensorSelect');
+        if (!select || !select.value) return;
+        let sub;
+        try { sub = JSON.parse(select.value); } catch (e) { return; }
+        if (isChecked(sub.node_id, sub.sensor_name)) return;
+        await saveSubscriptions([...subscriptions, sub]);
+        renderCatalog();
+        const { sensor, nodeName } = subLabel(sub);
+        showNotifyStatus('success', `Subscribed to ${sensor} on ${nodeName}`);
+    }
+
+    async function removeSubscription(index) {
+        const next = subscriptions.filter((_, i) => i !== index);
         await saveSubscriptions(next);
+        renderCatalog();
         showNotifyStatus('success', `${next.length} subscription(s) saved`);
     }
 
     async function loadCatalog() {
-        const box = document.getElementById('notifySensorCatalog');
-        if (box) box.innerHTML = '<div class="text-muted small text-center py-3">Loading sensors…</div>';
+        const select = document.getElementById('notifySensorSelect');
+        if (select) {
+            select.disabled = true;
+            select.innerHTML = '<option value="">Loading sensors…</option>';
+        }
         try {
-            const res = await fetch('/api/detection-sensors/catalog?hours=168');
+            const res = await fetch('/api/detection-sensors/catalog?hours=720');
             const data = await res.json();
             catalog = data.sensors || [];
             renderCatalog();
         } catch (e) {
-            if (box) box.innerHTML = `<div class="text-danger small text-center py-3">${escapeHtml(e.message)}</div>`;
+            if (select) select.innerHTML = `<option value="">Failed to load sensors: ${escapeHtml(e.message)}</option>`;
+            renderSubscriptions();
         }
     }
 
@@ -674,7 +729,11 @@
         });
 
         document.getElementById('notifyRefreshCatalogBtn')?.addEventListener('click', loadCatalog);
-        document.getElementById('notifySelectAllNodeSensors')?.addEventListener('change', renderCatalog);
+        document.getElementById('notifySensorSelect')?.addEventListener('change', (e) => {
+            const addBtn = document.getElementById('notifySensorAddBtn');
+            if (addBtn) addBtn.disabled = !e.target.value;
+        });
+        document.getElementById('notifySensorAddBtn')?.addEventListener('click', addSelectedSubscription);
         await loadCatalog();
     }
 
