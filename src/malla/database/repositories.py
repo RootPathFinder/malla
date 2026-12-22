@@ -19,6 +19,9 @@ from .connection import get_db_connection
 
 logger = logging.getLogger(__name__)
 
+_GATEWAY_IDS_TTL_SECONDS = 300
+_gateway_ids_cache: dict[str, tuple[float, list[str]]] = {}
+
 
 def _prefer_long_node_label(
     node_id: int | None,
@@ -1201,7 +1204,15 @@ class PacketRepository:
 
     @staticmethod
     def get_unique_gateway_ids() -> list[str]:
-        """Get list of unique gateway IDs."""
+        """Get list of unique gateway IDs.
+
+        Requires a scan of the whole packet_history index, so results are
+        cached for ``_GATEWAY_IDS_TTL_SECONDS``.
+        """
+        cached = _gateway_ids_cache.get("ids")
+        if cached and time.time() - cached[0] < _GATEWAY_IDS_TTL_SECONDS:
+            return list(cached[1])
+
         try:
             conn = get_db_connection()
             cursor = conn.cursor()
@@ -1215,7 +1226,8 @@ class PacketRepository:
 
             gateways = [row["gateway_id"] for row in cursor.fetchall()]
             conn.close()
-            return gateways
+            _gateway_ids_cache["ids"] = (time.time(), gateways)
+            return list(gateways)
 
         except Exception as e:
             logger.error(f"Error getting gateway IDs: {e}")
@@ -4455,16 +4467,6 @@ class LocationRepository:
                 AND ph.raw_payload IS NOT NULL
                 ORDER BY ph.timestamp DESC
             """
-
-            # Ensure we have optimal indexes for this query
-            try:
-                cursor.execute("""
-                    CREATE INDEX IF NOT EXISTS idx_packet_history_position_lookup
-                    ON packet_history(portnum, from_node_id, timestamp DESC)
-                    WHERE portnum = 3 AND raw_payload IS NOT NULL
-                """)
-            except Exception as e:
-                logger.debug(f"Index creation skipped or failed: {e}")
 
             query_start = time.time()
             cursor.execute(query, node_ids_params)

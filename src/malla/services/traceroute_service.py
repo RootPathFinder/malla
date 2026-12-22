@@ -1315,11 +1315,14 @@ class TracerouteService:
         """
         from ..database import get_db_connection
 
+        if node_ids is not None and len(node_ids) == 0:
+            return {}
+
         try:
             conn = get_db_connection()
             cursor = conn.cursor()
 
-            if not node_ids:
+            if node_ids is None:
                 # Get all nodes' last_seen times
                 cursor.execute("""
                     SELECT from_node_id, MAX(timestamp) as last_seen

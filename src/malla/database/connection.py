@@ -392,9 +392,7 @@ def _ensure_schema_migrations(cursor: sqlite3.Cursor) -> None:
                 )
                 """
             )
-            logging.info(
-                "Added solar forecast columns/cache via auto-migration"
-            )
+            logging.info("Added solar forecast columns/cache via auto-migration")
             _SCHEMA_MIGRATIONS_DONE.add("node_info_solar_forecast")
         except sqlite3.OperationalError as exc:
             if "duplicate column name" in str(exc).lower():
@@ -430,33 +428,21 @@ def _ensure_schema_migrations(cursor: sqlite3.Cursor) -> None:
 
     # Migration: Add scaling indexes for 1000+ node performance
     if "scaling_indexes" not in _SCHEMA_MIGRATIONS_DONE:
-        try:
-            # Index on destination for packet filtering
-            cursor.execute(
-                "CREATE INDEX IF NOT EXISTS idx_packet_destination ON packet_history(destination)"
-            )
-            # Index on short_name for text search
-            cursor.execute(
-                "CREATE INDEX IF NOT EXISTS idx_node_short_name ON node_info(short_name)"
-            )
-            # Index on long_name for text search
-            cursor.execute(
-                "CREATE INDEX IF NOT EXISTS idx_node_long_name ON node_info(long_name)"
-            )
-            # Composite index for common packet queries
-            cursor.execute(
-                "CREATE INDEX IF NOT EXISTS idx_packet_from_time ON packet_history(from_node_id, timestamp DESC)"
-            )
-            # Index for traceroute queries
-            cursor.execute(
-                "CREATE INDEX IF NOT EXISTS idx_packet_portnum_time ON packet_history(portnum_name, timestamp DESC)"
-            )
-            # Index for gateway queries
-            cursor.execute(
-                "CREATE INDEX IF NOT EXISTS idx_packet_gateway_time ON packet_history(gateway_id, timestamp DESC)"
-            )
-            logging.info("Added scaling indexes for 1000+ node performance")
-            _SCHEMA_MIGRATIONS_DONE.add("scaling_indexes")
-        except sqlite3.OperationalError as exc:
-            logging.warning(f"Failed to add scaling indexes: {exc}")
-            _SCHEMA_MIGRATIONS_DONE.add("scaling_indexes")
+        for index_sql in _SCALING_INDEXES:
+            try:
+                cursor.execute(index_sql)
+            except sqlite3.OperationalError as exc:
+                logging.warning(f"Failed to add scaling index ({index_sql}): {exc}")
+        _SCHEMA_MIGRATIONS_DONE.add("scaling_indexes")
+
+
+_SCALING_INDEXES = (
+    "CREATE INDEX IF NOT EXISTS idx_packet_destination ON packet_history(to_node_id)",
+    "CREATE INDEX IF NOT EXISTS idx_node_short_name ON node_info(short_name)",
+    "CREATE INDEX IF NOT EXISTS idx_node_long_name ON node_info(long_name)",
+    "CREATE INDEX IF NOT EXISTS idx_packet_portnum_time ON packet_history(portnum_name, timestamp DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_packet_gateway_time ON packet_history(gateway_id, timestamp DESC)",
+    """CREATE INDEX IF NOT EXISTS idx_packet_history_position_lookup
+       ON packet_history(portnum, from_node_id, timestamp DESC)
+       WHERE portnum = 3 AND raw_payload IS NOT NULL""",
+)

@@ -63,7 +63,7 @@ def main():
         print("=" * 60)
         print(f"Database: {cfg.database_file}")
         print(f"Web UI: http://{cfg.host}:{cfg.port}")
-        print("Workers: auto-detected")
+        print("Workers: 1 (16 threads)")
         print(f"Debug mode: {cfg.debug}")
         print("=" * 60)
         print()
@@ -71,15 +71,16 @@ def main():
         # Configure Gunicorn
         gunicorn_config = {
             "bind": f"{cfg.host}:{cfg.port}",
-            "workers": None,  # Let Gunicorn auto-detect based on CPU cores
-            "worker_class": "sync",
-            "worker_connections": 1000,
-            "max_requests": 1000,
-            "max_requests_jitter": 50,
+            # A single process: the TCP admin connection, bot, job worker and
+            # caches are in-process singletons that must live in the process
+            # serving requests (not a pre-fork master), so scale with threads.
+            "workers": 1,
+            "worker_class": "gthread",
+            "threads": 16,
             # Live multi-hop telemetry polls can wait up to ~55s per request.
             "timeout": 90,
             "keepalive": 2,
-            "preload_app": True,
+            "preload_app": False,
             "access_log_format": '%(h)s %(l)s %(u)s %(t)s "%(r)s" %(s)s %(b)s "%(f)s" "%(a)s" %(D)s',
             "accesslog": "-",  # Log to stdout
             "errorlog": "-",  # Log to stderr
@@ -106,11 +107,11 @@ def main():
                         self.cfg.set(key.lower(), value)
 
             def load(self):
-                return self.application
+                return self.application()
 
-        # Start Gunicorn
+        # Start Gunicorn; the app is created inside the worker process
         logger.info(f"Starting Gunicorn server on {cfg.host}:{cfg.port}")
-        MallaWSGIApplication(get_application(), gunicorn_config).run()
+        MallaWSGIApplication(get_application, gunicorn_config).run()
 
     except ImportError:
         logger.error(

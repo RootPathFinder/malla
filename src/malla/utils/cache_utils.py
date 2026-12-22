@@ -60,14 +60,25 @@ def cache_response(ttl_seconds: int = 60):
 
             response = func(*args, **kwargs)
 
-            # Store in cache
-            _cache[cache_key] = (now, response)
+            if _is_success(response):
+                _cache[cache_key] = (now, response)
 
             return response
 
         return wrapper
 
     return decorator
+
+
+def _is_success(response: Any) -> bool:
+    """Return True if a Flask view return value represents a 2xx response."""
+    if isinstance(response, tuple):
+        parts: tuple[Any, ...] = response
+        if len(parts) > 1 and isinstance(parts[1], int):
+            return 200 <= parts[1] < 300
+        response = parts[0] if parts else None
+    status_code = getattr(response, "status_code", 200)
+    return isinstance(status_code, int) and 200 <= status_code < 300
 
 
 def clear_cache():

@@ -710,6 +710,7 @@ def api_traceroute_details(packet_id):
 
 
 @api_bp.route("/locations")
+@cache_response(ttl_seconds=30)
 def api_locations():
     """
     API endpoint for node location data with network topology.
@@ -1478,6 +1479,7 @@ def api_traceroute_link(node1_id, node2_id):
 
 
 @api_bp.route("/traceroute/graph")
+@cache_response(ttl_seconds=30)
 def api_traceroute_graph():
     """API endpoint for traceroute network graph data."""
     logger.info("API traceroute graph endpoint accessed")

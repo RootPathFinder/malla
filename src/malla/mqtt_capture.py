@@ -79,6 +79,7 @@ DECRYPTION_KEYS: list[str] = _cfg.get_decryption_keys()
 
 # Data retention settings
 DATA_RETENTION_HOURS: int = _cfg.data_retention_hours
+CLEANUP_BATCH_SIZE = 5000
 
 # Logging configuration – falls back to INFO if an invalid level was supplied
 LOG_LEVEL = _cfg.log_level.upper()
@@ -977,51 +978,71 @@ def cleanup_old_data() -> None:
     packets_deleted = 0
     nodes_deleted = 0
 
-    with db_lock:
-        conn = sqlite3.connect(DATABASE_FILE, timeout=30.0)
-        conn.row_factory = sqlite3.Row
-        cursor = conn.cursor()
+    conn = sqlite3.connect(DATABASE_FILE, timeout=30.0)
+    conn.row_factory = sqlite3.Row
+    cursor = conn.cursor()
 
-        try:
-            # Delete old packet history records
-            cursor.execute(
-                "DELETE FROM packet_history WHERE timestamp < ?", (cutoff_time,)
+    try:
+        # Delete in small batches, releasing the write lock between batches so
+        # packet capture and web readers aren't stalled by one huge transaction.
+        while True:
+            with db_lock:
+                cursor.execute(
+                    """
+                    DELETE FROM packet_history WHERE id IN (
+                        SELECT id FROM packet_history WHERE timestamp < ? LIMIT ?
+                    )
+                    """,
+                    (cutoff_time, CLEANUP_BATCH_SIZE),
+                )
+                batch_deleted = cursor.rowcount
+                conn.commit()
+            packets_deleted += batch_deleted
+            if batch_deleted < CLEANUP_BATCH_SIZE:
+                break
+            time.sleep(0.05)
+
+        # Delete node_info records for nodes that haven't been seen recently
+        # and have no packets in the packet_history table. The NOT IN subquery
+        # scans the whole table, so only run it when there are candidates.
+        cursor.execute(
+            "SELECT 1 FROM node_info WHERE last_updated < ? LIMIT 1", (cutoff_time,)
+        )
+        if cursor.fetchone():
+            with db_lock:
+                cursor.execute(
+                    """
+                    DELETE FROM node_info
+                    WHERE last_updated < ?
+                    AND node_id NOT IN (
+                        SELECT DISTINCT from_node_id FROM packet_history WHERE from_node_id IS NOT NULL
+                        UNION
+                        SELECT DISTINCT to_node_id FROM packet_history WHERE to_node_id IS NOT NULL
+                    )
+                    """,
+                    (cutoff_time,),
+                )
+                nodes_deleted = cursor.rowcount
+                conn.commit()
+
+        if packets_deleted > 0:
+            cursor.execute("PRAGMA optimize")
+
+        if packets_deleted > 0 or nodes_deleted > 0:
+            logging.info(
+                f"🧹 Cleaned up {packets_deleted} old packets and {nodes_deleted} unused nodes "
+                f"older than {DATA_RETENTION_HOURS} hours"
             )
-            packets_deleted = cursor.rowcount
-
-            # Delete node_info records for nodes that haven't been seen recently
-            # and have no packets in the packet_history table
-            cursor.execute(
-                """
-                DELETE FROM node_info
-                WHERE last_updated < ?
-                AND node_id NOT IN (
-                    SELECT DISTINCT from_node_id FROM packet_history WHERE from_node_id IS NOT NULL
-                    UNION
-                    SELECT DISTINCT to_node_id FROM packet_history WHERE to_node_id IS NOT NULL
-                )
-                """,
-                (cutoff_time,),
+        else:
+            logging.debug(
+                f"No data to clean up (retention: {DATA_RETENTION_HOURS} hours)"
             )
-            nodes_deleted = cursor.rowcount
 
-            conn.commit()
-
-            if packets_deleted > 0 or nodes_deleted > 0:
-                logging.info(
-                    f"🧹 Cleaned up {packets_deleted} old packets and {nodes_deleted} unused nodes "
-                    f"older than {DATA_RETENTION_HOURS} hours"
-                )
-            else:
-                logging.debug(
-                    f"No data to clean up (retention: {DATA_RETENTION_HOURS} hours)"
-                )
-
-        except Exception as e:
-            logging.error(f"Error during data cleanup: {e}")
-            conn.rollback()
-        finally:
-            conn.close()
+    except Exception as e:
+        logging.error(f"Error during data cleanup: {e}")
+        conn.rollback()
+    finally:
+        conn.close()
 
 
 def cleanup_worker() -> None:
